@@ -1412,7 +1412,7 @@ void write_midi(const std::filesystem::path& path, const std::vector<Note>& note
     output.put(0);
     output.put(1);
     output.put(0x01);
-    output.put(0xe0);
+    output.put(static_cast<char>(0xe0));
     output.write("MTrk", 4);
     write_be32(output, static_cast<std::uint32_t>(track.size()));
     for (const auto byte : track) {
@@ -1505,7 +1505,7 @@ void write_midi(const std::filesystem::path& path, const ScoreDocument& score) {
     output.put(0);
     output.put(1);
     output.put(0x01);
-    output.put(0xe0);
+    output.put(static_cast<char>(0xe0));
     output.write("MTrk", 4);
     write_be32(output, static_cast<std::uint32_t>(track.size()));
     for (const auto byte : track) output.put(static_cast<char>(byte));

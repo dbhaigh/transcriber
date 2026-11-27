@@ -33,7 +33,10 @@ from acquire import acquire
 from performance import compare_reports, percentile, long_report_markdown, summarize_timings
 from evaluation_environment import host_identity
 from quality_release_gate import compare as compare_release_quality
-from release_report import MANUAL_CHECKS, create_report, manual_evidence, test_evidence
+from release_report import (
+    LEGACY_MANUAL_CHECKS, MANUAL_CHECKS, VIDEO_MANUAL_CHECKS,
+    create_report, manual_evidence, markdown as release_markdown, test_evidence,
+)
 from onnx_fixtures import write_model
 
 RUNNER = Path(sys.argv[1]).resolve() if len(sys.argv) > 1 else None
@@ -226,10 +229,14 @@ class MetricsTests(unittest.TestCase):
             acceptance = Path(temporary) / "manual.json"
             acceptance.write_text(json.dumps({
                 "schema_version": 1,
-                "checks": {name: {"status": "not_run"} for name in MANUAL_CHECKS},
+                "checks": {name: {"status": "pass"} for name in LEGACY_MANUAL_CHECKS},
             }), encoding="utf-8")
             report, pending = manual_evidence(acceptance)
             self.assertEqual(report["status"], "pending")
+            self.assertEqual(report["source_schema_version"], 1)
+            self.assertTrue(all(report["checks"][name]["status"] == "not_run"
+                                for name in VIDEO_MANUAL_CHECKS))
+            self.assertEqual(set(report["pending"]), set(VIDEO_MANUAL_CHECKS))
             self.assertTrue(pending)
             junit = Path(temporary) / "ctest.xml"
             junit.write_text(
@@ -244,6 +251,33 @@ class MetricsTests(unittest.TestCase):
                              ("fail", 3, 1, 1, 1))
             self.assertEqual(evidence["failed_tests"][0]["name"], "bad")
             self.assertEqual(evidence["skipped_tests"][0]["details"], "needs fixture")
+
+    def test_manual_acceptance_v2_defaults_omitted_video_checks_to_not_run(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            acceptance = Path(temporary) / "manual-v2.json"
+            acceptance.write_text(json.dumps({
+                "schema_version": 2,
+                "checks": {name: {"status": "pass"} for name in LEGACY_MANUAL_CHECKS},
+            }), encoding="utf-8")
+            report, _ = manual_evidence(acceptance)
+            self.assertEqual(report["source_schema_version"], 2)
+            self.assertEqual(report["status"], "pending")
+            self.assertEqual(set(report["pending"]), set(VIDEO_MANUAL_CHECKS))
+
+    def test_release_report_without_manual_file_lists_video_checks_pending(self):
+        report, pending = manual_evidence(None)
+        self.assertEqual(report["status"], "pending")
+        self.assertEqual(set(report["checks"]), set(MANUAL_CHECKS))
+        self.assertEqual(set(report["pending"]), set(MANUAL_CHECKS))
+        self.assertTrue(any("video checks" in item for item in pending))
+        args = SimpleNamespace(
+            quality=[], quality_gate=[], performance=[], ctest_junit=None,
+            manual_acceptance=None, change_summary="unit test", limitation=[],
+        )
+        report = create_report(args)
+        report_text = release_markdown(report)
+        self.assertIn("video_camera_selection_preview: **not_run**", report_text)
+        self.assertIn("video_long_take_measurements: **not_run**", report_text)
 
     def test_release_report_stays_pending_when_release_evidence_is_missing(self):
         args = SimpleNamespace(

@@ -6,6 +6,7 @@
 #include <map>
 #include <memory>
 #include <optional>
+#include <set>
 #include <stdexcept>
 #include <tuple>
 #include <utility>
@@ -17,6 +18,7 @@ struct CandidatePosition {
     int string_index{};
     int fret{};
     bool manually_corrected{};
+    double visual_disagreement{};
 };
 
 struct Group {
@@ -98,7 +100,8 @@ void validate_options(const FingeringOptions& options) {
     }
     for (const double cost : {options.fret_height_cost, options.preferred_position_cost,
              options.string_preference_cost, options.stretch_cost, options.repeated_string_cost,
-             options.string_crossing_cost, options.awkward_transition_cost, options.unresolved_note_cost}) {
+             options.string_crossing_cost, options.awkward_transition_cost,
+             options.unresolved_note_cost, options.visual_disagreement_cost}) {
         if (!std::isfinite(cost) || cost < 0.0) {
             throw std::invalid_argument("Fingering costs must be finite and non-negative.");
         }
@@ -183,6 +186,7 @@ FingeringCostComponents add_costs(FingeringCostComponents left,
     left.repeated_strings += right.repeated_strings;
     left.string_crossings += right.string_crossings;
     left.awkward_transitions += right.awkward_transitions;
+    left.visual_disagreement += right.visual_disagreement;
     return left;
 }
 
@@ -194,6 +198,7 @@ FingeringCostComponents position_cost(const CandidatePosition& position,
         position.fret > 0 ? options.preferred_position_cost *
             std::abs(position.fret - options.preferred_position) : 0.0;
     cost.string_preference = options.string_preference_cost * position.string_index;
+    cost.visual_disagreement = position.visual_disagreement;
     return cost;
 }
 
@@ -422,7 +427,8 @@ std::vector<int> parse_string_tuning(std::string_view midi_pitches) {
 double FingeringCostComponents::total() const {
     return fret_height + preferred_position + hand_movement +
            string_preference + chord_stretch + unassigned_notes +
-           repeated_strings + string_crossings + awkward_transitions;
+           repeated_strings + string_crossings + awkward_transitions +
+           visual_disagreement;
 }
 
 void validate_fingering_assignment(const std::vector<Note>& notes,
@@ -497,6 +503,31 @@ FingeringResult assign_fingerings(const std::vector<Note>& notes,
                 "Fingering notes require a valid MIDI pitch, onset, and duration.");
         }
     }
+    if (options.visual_observations.size() > 10000) {
+        throw std::invalid_argument("At most 10000 visual fingering observations may be scored.");
+    }
+    for (const auto& indexed : options.visual_observations) {
+        if (indexed.note_index >= notes.size()) {
+            throw std::invalid_argument(
+                "Visual fingering evidence refers to a missing note.");
+        }
+        const auto& observation = indexed.observation;
+        if ((observation.source != "Manual" &&
+             !observation.source.starts_with("Model:")) ||
+            observation.source.size() > 256 ||
+            observation.candidates.size() > 128) {
+            throw std::invalid_argument(
+                "Visual fingering evidence source or candidate count is invalid.");
+        }
+        for (const auto& candidate : observation.candidates) {
+            if (candidate.raw_score &&
+                (!std::isfinite(*candidate.raw_score) ||
+                 std::abs(*candidate.raw_score) > 1e9)) {
+                throw std::invalid_argument(
+                    "Raw visual fingering scores must be finite and bounded.");
+            }
+        }
+    }
 
     FingeringResult result;
     result.positions.resize(notes.size());
@@ -513,11 +544,71 @@ FingeringResult assign_fingerings(const std::vector<Note>& notes,
 
     std::vector<std::optional<CandidatePosition>> fixed_positions(notes.size());
     std::vector<std::vector<CandidatePosition>> candidates(notes.size());
+    std::vector<std::vector<std::set<std::pair<int, int>>>>
+        compatible_visual_positions(notes.size());
+    std::vector<std::set<std::pair<int, int>>> manual_visual_positions(notes.size());
     for (std::size_t index = 0; index < notes.size(); ++index) {
         candidates[index] = candidates_for(notes[index].midi_pitch, options);
         for (const auto& candidate : candidates[index]) {
             result.notes[index].playable_positions.push_back(
                 {index, candidate.string_index + 1, candidate.fret, false});
+        }
+    }
+    for (const auto& indexed : options.visual_observations) {
+        const auto& observation = indexed.observation;
+        auto& note_result = result.notes[indexed.note_index];
+        note_result.visual_observations.push_back(observation);
+        if (observation.state != VisualFingeringObservationState::Visible) continue;
+
+        std::set<std::pair<int, int>> compatible;
+        bool has_incompatible_candidate = false;
+        for (const auto& candidate : observation.candidates) {
+            const auto matching = std::find_if(
+                candidates[indexed.note_index].begin(),
+                candidates[indexed.note_index].end(),
+                [&candidate](const CandidatePosition& position) {
+                    return position.string_index + 1 == candidate.string_number &&
+                           position.fret == candidate.fret;
+                });
+            if (matching == candidates[indexed.note_index].end()) {
+                has_incompatible_candidate = true;
+                note_result.rejected_visual_candidates.push_back(
+                    {observation.id, candidate});
+            } else {
+                compatible.emplace(candidate.string_number, candidate.fret);
+            }
+        }
+        if (!compatible.empty()) {
+            compatible_visual_positions[indexed.note_index].push_back(
+                std::move(compatible));
+        }
+        if (observation.source == "Manual" &&
+            observation.candidates.size() == 1 &&
+            !has_incompatible_candidate) {
+            const auto& candidate = observation.candidates.front();
+            if (candidate.string_number > 0 && candidate.fret >= 0 &&
+                std::any_of(candidates[indexed.note_index].begin(),
+                    candidates[indexed.note_index].end(),
+                    [&candidate](const CandidatePosition& position) {
+                        return position.string_index + 1 == candidate.string_number &&
+                               position.fret == candidate.fret;
+                    })) {
+                manual_visual_positions[indexed.note_index].emplace(
+                    candidate.string_number, candidate.fret);
+            }
+        }
+    }
+    for (std::size_t note_index = 0; note_index < notes.size(); ++note_index) {
+        result.notes[note_index].performed_position_unknown =
+            manual_visual_positions[note_index].size() != 1;
+        for (auto& candidate : candidates[note_index]) {
+            for (const auto& supported : compatible_visual_positions[note_index]) {
+                if (!supported.contains(
+                        {candidate.string_index + 1, candidate.fret})) {
+                    candidate.visual_disagreement +=
+                        options.visual_disagreement_cost;
+                }
+            }
         }
     }
     std::vector<std::optional<std::size_t>> correction_for_note(notes.size());
@@ -664,6 +755,17 @@ FingeringResult assign_fingerings(const std::vector<Note>& notes,
     for (std::size_t index = 0; index < rejected_correction.size(); ++index) {
         if (rejected_correction[index]) {
             result.rejected_corrections.push_back(index);
+        }
+    }
+    for (std::size_t note_index = 0; note_index < notes.size(); ++note_index) {
+        if (!fixed_positions[note_index]) continue;
+        for (const auto& supported : compatible_visual_positions[note_index]) {
+            if (!supported.contains({
+                    fixed_positions[note_index]->string_index + 1,
+                    fixed_positions[note_index]->fret})) {
+                fixed_positions[note_index]->visual_disagreement +=
+                    options.visual_disagreement_cost;
+            }
         }
     }
 

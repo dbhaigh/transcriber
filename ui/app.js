@@ -48,8 +48,13 @@
   let savedAudioDeviceId = "";
   let savedSampleRate = "";
   let savedChannels = "";
+  let cameraDevices = [];
+  let savedCameraDeviceId = "";
+  let savedCameraFormat = "";
+  let cameraPreviewRunning = false;
   let timelineDuration = 1;
   let cursorTime = null;
+  let pendingVideoRelinkId = "";
   let sourceChanged = false;
   let selectedNoteId = "";
   let analysisPaused = false;
@@ -162,9 +167,23 @@
     const coalescedWindows = count("windows_coalesced");
     const refusedNotes = count("tracked_notes_refused");
     const overloaded = Boolean(metrics.overloaded);
+    const overloadObserved = Boolean(metrics.overload_observed);
     const overload = $("health-overload");
     overload.dataset.state = overloaded ? "active" : "none";
-    overload.textContent = `OVERLOAD: ${overloaded ? "active" : "none observed"} · queues ${inputDepth}/${inputCapacity}, ${eventDepth}/${eventCapacity} · refused ${refusedBlocks} blocks/${refusedNotes} notes · dropped ${droppedEvents} events/${coalescedEvents} UI deltas · skipped ${skippedFrames} frames · coalesced ${coalescedWindows} windows`;
+    overload.textContent = `OVERLOAD NOW: ${overloaded ? "active" : "clear"} · pressure this take: ${overloadObserved ? "observed" : "none"} · queues ${inputDepth}/${inputCapacity}, ${eventDepth}/${eventCapacity} · refused ${refusedBlocks} blocks/${refusedNotes} notes · dropped ${droppedEvents} events/${coalescedEvents} UI deltas · skipped ${skippedFrames} frames · coalesced ${coalescedWindows} windows`;
+
+    const reasonMask = count("degraded_reasons");
+    const degradationReasons = [
+      [1 << 1, "input refused"], [1 << 2, "input rejected"],
+      [1 << 3, "input gap"], [1 << 4, "sequence gap"],
+      [1 << 5, "analysis skipped"], [1 << 6, "events dropped"],
+      [1 << 7, "markers coalesced"], [1 << 8, "recording truncated"],
+      [1 << 9, "model errors"], [1 << 10, "notes refused"],
+    ].filter(([bit]) => (reasonMask & bit) !== 0).map(([, label]) => label);
+    const lossObserved = Boolean(metrics.loss_observed);
+    const takeLoss = $("health-take-loss");
+    takeLoss.dataset.state = lossObserved ? "active" : "none";
+    takeLoss.textContent = `TAKE LOSS: ${lossObserved ? degradationReasons.join(", ") || "observed" : "none observed"}`;
 
     const gapFrames = count("gap_frames");
     const sequenceGaps = count("sequence_gaps");
@@ -173,6 +192,18 @@
     const gap = $("health-input-gap");
     gap.dataset.state = inputGap ? "active" : "none";
     gap.textContent = `INPUT GAP: ${inputGap ? "detected" : "none observed"} · ${gapFrames} missing frames · ${sequenceGaps} sequence gaps · ${discontinuities} discontinuities`;
+
+    const video = message.video || metrics.video;
+    $("health-video-fps").textContent = video && Number(video.measured_fps) > 0
+      ? `${Number(video.measured_fps).toFixed(1)} fps` : "unmeasured";
+    $("health-video-preview-skips").textContent =
+      String(Number(video?.preview_skips) || 0);
+    $("health-video-recording-drops").textContent =
+      String(Number(video?.recording_drops) || 0);
+    $("health-video-segments").textContent = String(Number(video?.segments) || 0);
+    $("health-video-encoder").textContent = video?.encoder_state || "idle";
+    $("health-video-sync").textContent = video?.mapping_provenance || "unestimated";
+    if (video?.status) $("health-video-encoder").title = video.status;
 
     const driver = driverKnown
       ? `${driverLatency.toFixed(1)} ms reported` : "unknown";
@@ -270,6 +301,7 @@
       if (project.exports.musicxml) inputs.musicxml.value = project.exports.musicxml;
       if (project.exports.tab) inputs.tab.value = project.exports.tab;
       if (project.exports.midi) inputs.midi.value = project.exports.midi;
+      if (project.exports.json) inputs.json.value = project.exports.json;
     }
     const settings = project.settings || {};
     $("project-annotation").value = project.annotation_text || "";
@@ -333,8 +365,18 @@
       }
     }
     window.dispatchEvent(new CustomEvent("transcribe:project-active", {
-      detail: { active: true },
+      detail: { active: true, id: project.id || "", path: currentProjectPath },
     }));
+    window.dispatchEvent(new CustomEvent("transcribe:project-videos", {
+      detail: Array.isArray(project.videos) ? project.videos : [],
+    }));
+    window.dispatchEvent(new CustomEvent("transcribe:project-observations", {
+      detail: Array.isArray(project.visual_fingering_observations)
+        ? project.visual_fingering_observations : [],
+    }));
+    $("visual-disagreement-cost").value = String(
+      Number(settings.visual_disagreement_cost) || 0);
+    $("visual-disagreement-cost").disabled = false;
     if (!preserveSetup) {
       window.dispatchEvent(new CustomEvent("transcribe:project-settings", {
         detail: settings,
@@ -477,6 +519,17 @@
     $("asio-device").disabled = busy || !asioDevices.length;
     $("asio-sample-rate").disabled = busy || !asioDevices.length;
     $("asio-channels").disabled = busy || !asioDevices.length;
+    $("camera-device").disabled = busy || !window.transcribeConfig?.video ||
+      !cameraDevices.length;
+    $("camera-format").disabled = busy || !selectedCameraDevice() ||
+      !window.transcribeConfig?.video;
+    $("video-enabled").disabled = busy || !selectedCameraFormat() ||
+      !window.transcribeConfig?.video;
+    $("require-video").disabled = busy || !$("video-enabled").checked ||
+      !selectedCameraFormat() || !window.transcribeConfig?.video;
+    $("video-path").disabled = busy;
+    $("camera-preview-toggle").disabled = busy || !selectedCameraFormat() ||
+      !window.transcribeConfig?.video;
     ["tempo-auto", "meter-control", "key-control", "minor-control",
       "pickup-control", "written-transposition-control", "quantization-mode",
       "quantization-strength", "rhythm-evidence"].forEach((id) => {
@@ -592,6 +645,110 @@
     populateCaptureFormats(selected, Boolean(saved));
   }
 
+  function selectedCameraDevice() {
+    return cameraDevices.find((device) =>
+      String(device.id) === $("camera-device").value) || null;
+  }
+
+  function selectedCameraFormat() {
+    const device = selectedCameraDevice();
+    const index = Number($("camera-format").value);
+    return Number.isInteger(index) ? device?.formats?.[index] || null : null;
+  }
+
+  function populateCameraFormats(device, restore = false) {
+    const select = $("camera-format");
+    select.replaceChildren();
+    (device?.formats || []).forEach((format, index) => {
+      const option = document.createElement("option");
+      option.value = String(index);
+      option.textContent = `${format.width}×${format.height} · ${Number(format.fps).toFixed(2)} fps · ${format.subtype}`;
+      select.append(option);
+    });
+    const savedIndex = Number(savedCameraFormat);
+    select.value = restore && Number.isInteger(savedIndex) &&
+      device?.formats?.[savedIndex] ? String(savedIndex) : "0";
+    select.disabled = !device?.formats?.length || !window.transcribeConfig?.video;
+    $("video-enabled").disabled = !device?.formats?.length ||
+      !window.transcribeConfig?.video;
+    $("require-video").disabled = !device?.formats?.length ||
+      !window.transcribeConfig?.video ||
+      !$("video-enabled").checked;
+    $("camera-preview-toggle").disabled =
+      !device || !window.transcribeConfig?.video || !selectedCameraFormat();
+  }
+
+  function acceptCameraDevices(devices) {
+    cameraDevices = Array.isArray(devices) ? devices : [];
+    const select = $("camera-device");
+    select.replaceChildren();
+    select.disabled = !window.transcribeConfig?.video || !cameraDevices.length;
+    cameraDevices.forEach((device) => {
+      const option = document.createElement("option");
+      option.value = String(device.id);
+      option.textContent = device.name || "Camera";
+      select.append(option);
+    });
+    const saved = cameraDevices.find((device) =>
+      String(device.id) === savedCameraDeviceId);
+    const selected = saved || cameraDevices[0];
+    if (selected) {
+      select.value = String(selected.id);
+      populateCameraFormats(selected, Boolean(saved));
+      $("camera-setup-status").textContent = selected.formats?.length
+        ? `${cameraDevices.length} camera${cameraDevices.length === 1 ? "" : "s"} available.`
+        : "The selected camera reports no supported preview format.";
+    } else {
+      select.disabled = true;
+      $("camera-format").replaceChildren();
+      $("camera-format").add(new Option("No supported camera format", ""));
+      $("camera-format").disabled = true;
+      $("video-enabled").disabled = true;
+      $("require-video").disabled = true;
+      $("camera-preview-toggle").disabled = true;
+      $("camera-setup-status").textContent = "No camera is currently available.";
+    }
+  }
+
+  function drawSharedCameraPreview(buffer, width, height) {
+    const canvas = $("camera-preview-canvas");
+    const context = canvas.getContext("2d", { alpha: false });
+    if (!context || !Number.isInteger(width) || !Number.isInteger(height) ||
+        width < 1 || height < 1 || width * height * 4 !== buffer.byteLength) return;
+    canvas.width = width;
+    canvas.height = height;
+    const bgra = new Uint8Array(buffer);
+    const rgba = new Uint8ClampedArray(bgra.length);
+    for (let i = 0; i < bgra.length; i += 4) {
+      rgba[i] = bgra[i + 2];
+      rgba[i + 1] = bgra[i + 1];
+      rgba[i + 2] = bgra[i];
+      rgba[i + 3] = 255;
+    }
+    context.putImageData(new ImageData(rgba, width, height), 0, 0);
+  }
+
+  function drawJpegCameraPreview(message) {
+    if (!message.jpeg) return;
+    const image = new Image();
+    image.onload = () => {
+      const canvas = $("camera-preview-canvas");
+      canvas.width = image.naturalWidth;
+      canvas.height = image.naturalHeight;
+      canvas.getContext("2d", { alpha: false }).drawImage(image, 0, 0);
+    };
+    image.src = `data:image/jpeg;base64,${message.jpeg}`;
+  }
+
+  function setCameraPreviewState(running, transport, status) {
+    cameraPreviewRunning = Boolean(running);
+    $("camera-preview-toggle").textContent =
+      cameraPreviewRunning ? "Stop camera preview" : "Start camera preview";
+    $("camera-preview-toggle").setAttribute("aria-pressed", String(cameraPreviewRunning));
+    $("camera-preview-transport").textContent = transport || "Preview stopped";
+    $("camera-preview-status").textContent = status || "Preview stopped.";
+  }
+
   function loadSavedPaths() {
     try {
       const saved = JSON.parse(localStorage.getItem("transcribe.paths") || "{}");
@@ -627,6 +784,11 @@
       savedAudioDeviceId = saved.asioDeviceId || "";
       savedSampleRate = saved.sampleRate || "";
       savedChannels = saved.channels || "";
+      savedCameraDeviceId = saved.cameraDeviceId || "";
+      savedCameraFormat = saved.cameraFormat || "";
+      $("video-enabled").checked = Boolean(saved.videoEnabled);
+      $("require-video").checked = Boolean(saved.requireVideo);
+      $("video-path").value = saved.videoPath || "";
       if (saved.liveBackend) $("live-backend").value = saved.liveBackend;
       updateAnalysisControlState();
       updateTempoControlState();
@@ -671,6 +833,11 @@
       asioDeviceId: $("asio-device").value,
       sampleRate: $("asio-sample-rate").value,
       channels: $("asio-channels").value,
+      cameraDeviceId: $("camera-device").value,
+      cameraFormat: $("camera-format").value,
+      videoEnabled: $("video-enabled").checked,
+      requireVideo: $("require-video").checked,
+      videoPath: $("video-path").value,
       liveBackend: $("live-backend").value,
     }));
   }
@@ -1164,7 +1331,7 @@
   }
 
   function receiveLiveEventBatch(message) {
-    if (Number(message.version) !== 1 ||
+    if (Number(message.version) !== 3 ||
         !Number.isInteger(message.sequence)) return;
     const job = Number(message.job) || 0;
     if (job && job < liveStatusJob) return;
@@ -1336,6 +1503,26 @@
 
   function handleMessage(event) {
     const message = event.data || {};
+    if (message.type === "visual-analysis-metrics") {
+      const metrics = message.metrics || {};
+      const count = (name) => {
+        const value = Number(metrics[name]);
+        return Number.isSafeInteger(value) && value >= 0 ? value : 0;
+      };
+      $("health-video-analysis-skips").textContent =
+        String(count("frames_superseded") + count("frames_stale"));
+      const failures = count("model_errors") + count("worker_errors") +
+        count("callback_errors");
+      const status = $("health-video-analysis-status");
+      status.textContent = failures
+        ? `error (${failures})`
+        : `${count("frames_inferred")} frames · ${count("observations_emitted")} observations`;
+      status.title = typeof metrics.last_error === "string"
+        ? metrics.last_error.slice(0, 512) : "";
+      window.dispatchEvent(new CustomEvent("transcribe:visual-analysis-metrics",
+        { detail: metrics }));
+      return;
+    }
     if (message.type === "live-status") {
       if (Number(message.version) !== 1) return;
       const job = Number(message.job) || 0;
@@ -1391,11 +1578,19 @@
       acceptAsioDevices(message.devices);
       return;
     }
+    if (message.type === "camera-devices") {
+      acceptCameraDevices(message.devices);
+      return;
+    }
     if (message.type === "ready") {
       window.transcribeConfig = message;
       window.dispatchEvent(new CustomEvent("transcribe:config", { detail: message }));
       if (!message.asio && mode === "asio") selectMode("file");
       $("asio-mode").disabled = !message.asio;
+      $("camera-device").disabled = !message.video;
+      $("camera-setup-status").textContent = message.video
+        ? "Loading available cameras…" : "Camera capture is unavailable in this build.";
+      if (message.video) send("list-cameras");
       document.querySelectorAll('[data-field="model"]').forEach((button) => button.disabled = !message.onnx);
       $("model-path").disabled = !message.onnx;
       $("polyphonic").disabled = !message.onnx;
@@ -1413,7 +1608,103 @@
       updateModelStatus();
       return;
     }
+    if (message.type === "camera-preview-status") {
+      setCameraPreviewState(message.running, message.transport, message.status);
+      return;
+    }
+    if (message.type === "camera-preview") {
+      drawJpegCameraPreview(message);
+      return;
+    }
+    if (message.type === "camera-preview-error") {
+      setCameraPreviewState(false, "Preview stopped", message.message);
+      showError(message.message || "Camera preview failed.");
+      return;
+    }
+    if (message.type === "calibration-detection-started") {
+      setBusy(true, true);
+      window.dispatchEvent(new CustomEvent("transcribe:video-calibration-started", {
+        detail: message,
+      }));
+      return;
+    }
+    if (message.type === "video-calibration-onsets") {
+      setBusy(false, true);
+      window.dispatchEvent(new CustomEvent("transcribe:video-calibration-onsets", {
+        detail: message,
+      }));
+      return;
+    }
+    if (message.type === "video-calibration-preview" ||
+        message.type === "video-calibration-discarded") {
+      window.dispatchEvent(new CustomEvent(`transcribe:${message.type}`, {
+        detail: message,
+      }));
+      return;
+    }
+    if (message.type === "video-calibration-updated") {
+      window.dispatchEvent(new CustomEvent("transcribe:project-videos", {
+        detail: Array.isArray(message.project?.videos) ? message.project.videos : [],
+      }));
+      projectDirty = true;
+      updateProjectTitle();
+      scheduleProjectAutosave();
+      window.dispatchEvent(new CustomEvent("transcribe:video-calibration-updated", {
+        detail: message,
+      }));
+      setStatus(message.message || "Video clock changed; save the project to keep it", 100);
+      return;
+    }
+    if (message.type === "fretboard-calibration-updated") {
+      window.dispatchEvent(new CustomEvent("transcribe:project-videos", {
+        detail: Array.isArray(message.project?.videos) ? message.project.videos : [],
+      }));
+      projectDirty = true;
+      updateProjectTitle();
+      scheduleProjectAutosave();
+      window.dispatchEvent(new CustomEvent(
+        "transcribe:fretboard-calibration-updated", { detail: message },
+      ));
+      setStatus(message.message || "Fretboard geometry changed; save the project to keep it", 100);
+      return;
+    }
+    if (message.type === "visual-fingering-updated") {
+      window.dispatchEvent(new CustomEvent("transcribe:project-videos", {
+        detail: Array.isArray(message.project?.videos) ? message.project.videos : [],
+      }));
+      window.dispatchEvent(new CustomEvent("transcribe:project-observations", {
+        detail: Array.isArray(message.project?.visual_fingering_observations)
+          ? message.project.visual_fingering_observations : [],
+      }));
+      if (message.project?.settings) {
+        $("visual-disagreement-cost").value = String(
+          Number(message.project.settings.visual_disagreement_cost) || 0);
+      }
+      if (message.fingering) {
+        window.dispatchEvent(new CustomEvent("transcribe:fingering", {
+          detail: message.fingering,
+        }));
+      }
+      projectDirty = true;
+      updateProjectTitle();
+      scheduleProjectAutosave();
+      window.dispatchEvent(new CustomEvent(
+        "transcribe:visual-fingering-updated", { detail: message },
+      ));
+      setStatus(message.message || "Visual fingering evidence updated", 100);
+      return;
+    }
     if (message.type === "field") {
+      if (message.field === "project-video-relink") {
+        if (message.value && pendingVideoRelinkId) {
+          send("relink-project-video", {
+            video_id: pendingVideoRelinkId,
+            path: message.value,
+          });
+        }
+        pendingVideoRelinkId = "";
+        return;
+      }
       if (message.field === "project-relink") {
         if (message.value) window.dispatchEvent(new CustomEvent("transcribe:project-relink", {
           detail: { path: message.value, generation: ++projectEditGeneration },
@@ -1437,6 +1728,11 @@
         return;
       }
       const input = inputs[message.field];
+      if (message.field === "video") {
+        $("video-path").value = message.value;
+        savePaths();
+        return;
+      }
       if (input) {
         input.value = message.value;
         if (message.field === "input" || message.field === "isolated") {
@@ -1479,6 +1775,13 @@
     }
     if (message.type === "project-relinked") {
       acceptProjectInfo(message.project);
+      if (message.video_relinked) {
+        projectDirty = false;
+        hasUnexportedEdits = false;
+        updateProjectTitle();
+        setStatus("Video relinked and project saved; score timing and audio were not changed", 100);
+        return;
+      }
       projectDirty = true;
       hasUnexportedEdits = true;
       $("isolation-reviewed").checked = false;
@@ -1822,6 +2125,9 @@
       return;
     }
     if (message.type === "error") {
+      window.dispatchEvent(new CustomEvent("transcribe:host-error", {
+        detail: message.message || "The requested operation failed.",
+      }));
       window.dispatchEvent(new CustomEvent("transcribe:playback-error"));
       setBusy(false);
       if (acceptedNotesBeforeLiveCapture) {
@@ -1843,7 +2149,10 @@
   document.querySelectorAll(".browse-button").forEach((button) => {
     button.addEventListener("click", () => {
       const field = button.dataset.field;
-      send("browse", { field, current: inputs[field].value });
+      send("browse", {
+        field,
+        current: field === "video" ? $("video-path").value : inputs[field].value,
+      });
     });
   });
   $("new-project").addEventListener("click", () => {
@@ -1863,11 +2172,39 @@
   });
   $("relink-project-audio").addEventListener("click", () =>
     send("browse", { field: "project-relink", current: inputs.input.value }));
+  window.addEventListener("transcribe:relink-video", (event) => {
+    const videoId = String(event.detail?.video_id || "");
+    if (!videoId) return;
+    pendingVideoRelinkId = videoId;
+    send("browse", { field: "project-video-relink", current: "" });
+  });
+  window.addEventListener("transcribe:video-calibration-action", (event) => {
+    const actions = new Set([
+      "detect-video-calibration", "preview-video-calibration",
+      "accept-video-calibration", "discard-video-calibration",
+      "nudge-video-clock", "undo-video-clock-nudge",
+      "save-fretboard-calibration", "clear-fretboard-calibration",
+      "save-visual-fingering-observation",
+      "remove-visual-fingering-observation",
+    ]);
+    if (actions.has(event.detail?.action)) {
+      send(event.detail.action, event.detail.fields || {});
+    }
+  });
   $("project-annotation").addEventListener("input", () => {
     if (!activeProjectTitle) return;
     projectDirty = true;
     updateProjectTitle();
     scheduleProjectAutosave();
+  });
+  $("visual-disagreement-cost").addEventListener("change", () => {
+    const cost = Number($("visual-disagreement-cost").value);
+    if (!activeProjectTitle || !Number.isFinite(cost) || cost < 0 ||
+        cost > 1000000) {
+      showError("Visual disagreement cost must be between 0 and 1,000,000.");
+      return;
+    }
+    send("set-visual-disagreement-cost", { cost: String(cost) });
   });
   window.addEventListener("transcribe:save-request", () => requestSaveProject(false));
   $("project-summary-button").addEventListener("click", () => {
@@ -1908,6 +2245,12 @@
     if (mode === "asio" &&
         (!(Number($("latency-ms").value) >= 20) || Number($("latency-ms").value) > 50)) {
       showError("Realtime analysis latency must be between 20 and 50 milliseconds.");
+      return;
+    }
+    if (mode === "asio" && $("video-enabled").checked &&
+        (!$("video-path").value.trim() || !selectedCameraDevice() ||
+         !selectedCameraFormat())) {
+      showError("Choose an available camera, format, and MP4 destination before recording video.");
       return;
     }
     if (mode === "asio" && $("live-backend").value !== "yin" &&
@@ -2021,6 +2364,14 @@
       tab: inputs.tab.value,
       midi: inputs.midi.value,
       json: inputs.json.value,
+      video_enabled: mode === "asio" && $("video-enabled").checked ? "1" : "0",
+      require_video: $("require-video").checked ? "1" : "0",
+      camera_device: $("camera-device").value,
+      camera_width: selectedCameraFormat()?.width || "",
+      camera_height: selectedCameraFormat()?.height || "",
+      camera_fps: selectedCameraFormat()?.fps || "",
+      camera_subtype: selectedCameraFormat()?.subtype || "",
+      video_path: $("video-path").value,
       review_mode: mode === "file" && $("review-mode").checked ? "1" : "0",
       bounded_inference: mode === "file" && window.transcribeConfig?.onnx &&
         $("bounded-inference").checked ? "1" : "0",
@@ -2152,6 +2503,35 @@
   $("asio-device").addEventListener("change", () => {
     populateCaptureFormats(selectedAsioDevice());
   });
+  $("camera-device").addEventListener("change", () => {
+    populateCameraFormats(selectedCameraDevice());
+    savePaths();
+  });
+  $("camera-format").addEventListener("change", savePaths);
+  $("video-path").addEventListener("change", savePaths);
+  $("video-enabled").addEventListener("change", () => {
+    $("require-video").disabled = !$("video-enabled").checked ||
+      !window.transcribeConfig?.video || !selectedCameraFormat();
+    savePaths();
+  });
+  $("require-video").addEventListener("change", savePaths);
+  $("camera-preview-toggle").addEventListener("click", () => {
+    if (cameraPreviewRunning) {
+      send("stop-preview");
+      return;
+    }
+    const device = selectedCameraDevice();
+    const format = selectedCameraFormat();
+    if (!device || !format) return showError("Choose an available camera and format first.");
+    $("view-tab-camera-preview").click();
+    send("start-preview", {
+      camera_device: device.id,
+      camera_width: format.width,
+      camera_height: format.height,
+      camera_fps: format.fps,
+      camera_subtype: format.subtype,
+    });
+  });
   ["asio-sample-rate", "asio-channels", "live-backend"].forEach((id) => {
     $(id).addEventListener("change", () => {
       savePaths();
@@ -2250,6 +2630,21 @@
     updateJourney();
     if (window.chrome && window.chrome.webview) {
       window.chrome.webview.addEventListener("message", handleMessage);
+      window.chrome.webview.addEventListener("sharedbufferreceived", (event) => {
+        let buffer;
+        try {
+          buffer = event.getBuffer();
+          if (event.additionalData?.type === "camera-preview") {
+            drawSharedCameraPreview(
+              buffer,
+              Number(event.additionalData.width),
+              Number(event.additionalData.height),
+            );
+          }
+        } finally {
+          if (buffer) window.chrome.webview.releaseBuffer(buffer);
+        }
+      });
       send("ready");
     }
   });

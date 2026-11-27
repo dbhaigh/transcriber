@@ -79,7 +79,9 @@ def run_browser(root, page, budget=10000, realtime=False, replay=None):
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
     try:
-        with tempfile.TemporaryDirectory(prefix="transcriber-browser-") as profile:
+        # Browser helper processes can briefly hold profile files after exit.
+        with tempfile.TemporaryDirectory(prefix="transcriber-browser-",
+                                         ignore_cleanup_errors=True) as profile:
             if realtime:
                 return realtime_browser(browser, profile,
                     f"http://127.0.0.1:{server.server_port}/{page}", replay)

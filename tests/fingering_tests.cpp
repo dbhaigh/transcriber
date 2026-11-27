@@ -1,6 +1,7 @@
 #include "transcribe/fingering.hpp"
 #include "transcribe/guitar_tab.hpp"
 #include "transcribe/guitar_analysis.hpp"
+#include "transcribe/live_fingering.hpp"
 
 #include <catch2/catch_test_macros.hpp>
 #include <catch2/catch_approx.hpp>
@@ -82,6 +83,129 @@ TEST_CASE("extended guitar strings, reentrant tuning and physical fret limits st
     for (const auto text : {"", "64,", ",64", "128", "64,x", "64,,59"}) {
         REQUIRE_THROWS_AS(transcribe::parse_string_tuning(text), std::invalid_argument);
     }
+}
+
+TEST_CASE("visual fingering observations remain optional evidence and never auto-confirm positions",
+          "[fingering][visual-evidence]") {
+    const std::vector<transcribe::Note> notes{{64, 0, .5, "E4", .9}};
+    transcribe::FingeringOptions options;
+    options.maximum_alternatives = 16;
+    const auto baseline = transcribe::assign_fingerings(notes, options);
+
+    transcribe::VisualFingeringObservation observation;
+    observation.id = "visual-1";
+    observation.note_id = "note-1";
+    observation.video_id = "camera-1";
+    observation.epoch = 1;
+    observation.first_frame = 10;
+    observation.last_frame = 10;
+    observation.state = transcribe::VisualFingeringObservationState::Visible;
+    observation.source = "Model:vision-test";
+    observation.candidates = {{2, 5, .82}};
+    options.visual_observations = {{0, observation}};
+
+    const auto zero_cost =
+        transcribe::assign_fingerings(notes, options);
+    REQUIRE(zero_cost.alternatives.size() == baseline.alternatives.size());
+    for (std::size_t index = 0; index < baseline.alternatives.size(); ++index) {
+        REQUIRE(zero_cost.alternatives[index].cost.total() ==
+                baseline.alternatives[index].cost.total());
+        REQUIRE(zero_cost.alternatives[index].positions.front().string_number ==
+                baseline.alternatives[index].positions.front().string_number);
+        REQUIRE(zero_cost.alternatives[index].positions.front().fret ==
+                baseline.alternatives[index].positions.front().fret);
+    }
+    REQUIRE(zero_cost.notes.front().performed_position_unknown);
+    REQUIRE(zero_cost.notes.front().visual_observations.size() == 1);
+
+    options.visual_disagreement_cost = 1000;
+    const auto ranked = transcribe::assign_fingerings(notes, options);
+    REQUIRE(ranked.positions.front().string_number == 2);
+    REQUIRE(ranked.positions.front().fret == 5);
+    REQUIRE(ranked.cost.visual_disagreement == 0);
+
+    observation.source = "Manual";
+    options.visual_observations = {{0, observation}};
+    const auto manual = transcribe::assign_fingerings(notes, options);
+    REQUIRE_FALSE(manual.notes.front().performed_position_unknown);
+
+    observation.candidates = {{2, 5, .82}, {3, 9, .45}};
+    options.visual_observations = {{0, observation}};
+    REQUIRE(transcribe::assign_fingerings(notes, options)
+                .notes.front().performed_position_unknown);
+
+    observation.state = transcribe::VisualFingeringObservationState::Occluded;
+    options.visual_observations = {{0, observation}};
+    REQUIRE(transcribe::assign_fingerings(notes, options)
+                .notes.front().performed_position_unknown);
+
+    observation.state = transcribe::VisualFingeringObservationState::Visible;
+    observation.candidates = {{1, 1, .9}};
+    options.visual_observations = {{0, observation}};
+    const auto rejected = transcribe::assign_fingerings(notes, options);
+    REQUIRE(rejected.notes.front().rejected_visual_candidates.size() == 1);
+    REQUIRE(rejected.notes.front().rejected_visual_candidates.front()
+                .candidate.string_number == 1);
+    REQUIRE(std::none_of(rejected.notes.front().playable_positions.begin(),
+        rejected.notes.front().playable_positions.end(),
+        [](const auto& position) {
+            return position.string_number == 1 && position.fret == 1;
+        }));
+    REQUIRE(rejected.notes.front().performed_position_unknown);
+}
+
+TEST_CASE("live fingering validation supports all configured strings",
+          "[live][fingering]") {
+    const auto make_note = [](int pitch, std::uint64_t onset,
+                              std::uint64_t offset) {
+        transcribe::live::LiveNote note;
+        note.midi_pitch = pitch;
+        note.sample_rate = 1000;
+        note.onset_frame = onset;
+        note.offset_frame = offset;
+        return note;
+    };
+
+    transcribe::live::TranscriptionDocument seven_string_document(1000);
+    auto seven_string_note = make_note(35, 0, 1000);
+    const auto seven_id = seven_string_document.add_manual_note(
+        seven_string_note, "test", "seven-string-note");
+    transcribe::GuitarTabOptions options;
+    options.string_tuning = {64, 59, 55, 50, 45, 40, 35};
+    REQUIRE_NOTHROW(transcribe::validate_live_fingering_position(
+        *seven_string_document.note(seven_id), 7, 0, options));
+    const transcribe::LiveFingeringAssignments seven_assignments{
+        {seven_id, {7, 0}}};
+    REQUIRE_NOTHROW(transcribe::validate_live_fingering_assignments(
+        seven_string_document, seven_assignments, options));
+
+    transcribe::live::TranscriptionDocument twelve_string_document(1000);
+    auto twelve_string_note = make_note(64, 0, 1000);
+    const auto twelve_id = twelve_string_document.add_manual_note(
+        twelve_string_note, "test", "twelve-string-note");
+    options.string_tuning.assign(12, 64);
+    REQUIRE_NOTHROW(transcribe::validate_live_fingering_position(
+        *twelve_string_document.note(twelve_id), 12, 0, options));
+    REQUIRE_NOTHROW(transcribe::validate_live_fingering_assignments(
+        twelve_string_document, {{twelve_id, {12, 0}}}, options));
+    REQUIRE_THROWS_AS(transcribe::validate_live_fingering_position(
+        *twelve_string_document.note(twelve_id), 13, 0, options),
+        std::invalid_argument);
+
+    auto overlapping_note = make_note(64, 500, 1500);
+    const auto overlapping_id = twelve_string_document.add_manual_note(
+        overlapping_note, "test", "overlapping-twelve-string-note");
+    REQUIRE_THROWS_AS(transcribe::validate_live_fingering_assignments(
+        twelve_string_document,
+        {{twelve_id, {12, 0}}, {overlapping_id, {12, 0}}}, options),
+        std::invalid_argument);
+
+    transcribe::live::TranscriptionDocument six_string_document(1000);
+    const auto six_id = six_string_document.add_manual_note(
+        make_note(40, 0, 1000), "test", "six-string-note");
+    options.string_tuning.clear();
+    REQUIRE_NOTHROW(transcribe::validate_live_fingering_assignments(
+        six_string_document, {{six_id, {6, 0}}}, options));
 }
 
 TEST_CASE("guitar contour analysis preserves pitch calibration but never invents technique certainty",

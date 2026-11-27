@@ -176,7 +176,7 @@ def main():
                     "Heuristic confidence was mislabeled as a calibrated probability")
 
         project = json.loads(explicit_project.read_text(encoding="utf-8"))
-        require(project["project_schema_version"] == 2, "Native project export is not schema version 2")
+        require(project["project_schema_version"] == 6, "Native project export is not schema version 6")
         require(project["audio"]["reference_path"] == str(first.resolve()),
                 "Native project did not preserve the source audio reference")
         require(project["audio"]["sample_rate"] == 22050

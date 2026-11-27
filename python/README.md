@@ -13,6 +13,27 @@ supports the same licensed archives without requiring ONNX. The historical
 `evaluate_guitarset.py` entry point and stored results remain available; its
 scoring helpers now come from the shared `evaluation_metrics.py` module.
 
+## Visual fingering evaluation
+
+`visual_fingering_evaluation.py` evaluates manually labeled visual candidates
+without requiring Python imaging libraries or model weights. Each sample
+records a performer, explicit train/validation/test split, visibility state,
+ground-truth string/fret, model candidates with raw ranking scores and the
+audio-only ergonomic position. Dataset and model provenance, SHA-256 and
+license declarations are required; performers may not cross splits. The report
+includes string, fret and exact-position accuracy against the audio-only
+baseline for each split, visibility group, open strings, barre chords and
+performer.
+
+Run the tiny unit fixture with:
+
+```powershell
+python tests\visual_fingering_evaluation_tests.py
+```
+
+Fixture results test report shape and validation only. They are not accuracy
+claims and must not be used to adjust visual ranking weights.
+
 ## ONNX contract, version 1
 
 This section describes the historical **LegacyPitchV1** adapter, not every

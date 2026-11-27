@@ -1,31 +1,41 @@
 #define WIN32_LEAN_AND_MEAN
+#define NOMINMAX
 #include <windows.h>
+#include <wincodec.h>
 #include <commdlg.h>
 #include <mmsystem.h>
 #include <shellapi.h>
+#include <shlwapi.h>
 #include <wrl.h>
 #include <WebView2.h>
 
 #include "gui_transcription.hpp"
+#include "live_capture_controller.hpp"
+#include "project_video_resource.hpp"
+#include "project_video_stream.hpp"
 #include "transcribe/musicxml.hpp"
 #include "transcribe/project.hpp"
 #include "transcribe/review.hpp"
 #include "transcribe/guitar_analysis.hpp"
 #include "transcribe/preprocessing.hpp"
 #include "transcribe/live_bridge.hpp"
+#include "transcribe/live_fingering.hpp"
 #include "transcribe/output.hpp"
 
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <charconv>
 #include <cmath>
 #include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <cwctype>
+#include <cstring>
 #include <deque>
 #include <filesystem>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <map>
 #include <mutex>
@@ -39,13 +49,25 @@
 #include <unordered_map>
 #include <unordered_set>
 #include <utility>
+#include <variant>
 #include <vector>
 
 namespace {
 
 using Microsoft::WRL::ComPtr;
+using transcribe::gui::LiveBridgeState;
+using transcribe::gui::LiveCaptureCallbacks;
+using transcribe::gui::LiveCaptureOutcome;
+using transcribe::gui::LiveEditCommand;
+using transcribe::gui::LiveEditKind;
 
 constexpr wchar_t app_origin[] = L"https://appassets.transcribe/";
+constexpr wchar_t project_video_origin[] = L"https://projectvideo.transcribe";
+constexpr wchar_t project_video_resource_prefix[] =
+    L"https://projectvideo.transcribe/project-video/";
+constexpr wchar_t project_video_cors_headers[] =
+    L"Access-Control-Allow-Origin: https://appassets.transcribe\r\n"
+    L"Access-Control-Expose-Headers: Content-Range, Accept-Ranges\r\n";
 constexpr UINT message_complete = WM_APP + 1;
 constexpr UINT message_progress = WM_APP + 2;
 constexpr UINT message_live_preview = WM_APP + 3;
@@ -53,26 +75,41 @@ constexpr UINT message_audio_preview = WM_APP + 4;
 constexpr UINT message_project_autosave = WM_APP + 6;
 constexpr UINT message_live_events_ready = WM_APP + 7;
 constexpr UINT message_live_status = WM_APP + 8;
+constexpr UINT message_calibration_detection = WM_APP + 9;
 constexpr UINT_PTR live_session_timer = 0x4752;
+constexpr UINT_PTR camera_preview_timer = 0x4753;
 
 class ProjectAutosaver;
-struct LiveBridgeState;
-
-enum class LiveEditKind { Add, Update, Delete, Fingering };
-
-struct LiveEditCommand {
-    LiveEditKind kind{LiveEditKind::Update};
-    std::string note_id;
-    int midi_pitch{-1};
-    double onset_seconds{};
-    double duration_seconds{};
-    int string_number{};
-    int fret{};
-};
 
 struct ProgressMessage;
 struct LiveMessage;
 struct AudioPreviewMessage;
+
+struct CalibrationCandidateSet {
+    std::string project_id;
+    std::string video_id;
+    std::filesystem::path project_path;
+    std::filesystem::path audio_path;
+    std::uint32_t audio_sample_rate{};
+    std::uint64_t audio_frame_count{};
+    std::vector<transcribe::media::AudioCalibrationOnset> onsets;
+};
+
+struct PendingVideoCalibration {
+    std::string project_id;
+    std::string video_id;
+    std::filesystem::path project_path;
+    std::filesystem::path audio_path;
+    std::uint64_t epoch{};
+    std::uint32_t audio_sample_rate{};
+    transcribe::media::ClockMapping previous_mapping;
+    transcribe::media::CalibrationEstimate estimate;
+};
+
+struct CalibrationDetectionMessage {
+    CalibrationCandidateSet candidates;
+    std::string error;
+};
 
 struct AppState {
     HWND window{};
@@ -80,8 +117,14 @@ struct AppState {
     ComPtr<ICoreWebView2Environment> environment;
     ComPtr<ICoreWebView2Controller> controller;
     ComPtr<ICoreWebView2> webview;
+    std::unique_ptr<transcribe::video::VideoCaptureSource> preview_source;
+    transcribe::video::VideoFormat preview_format;
+    bool preview_shared_buffer_available{true};
+    bool preview_fallback_notified{};
+    std::chrono::steady_clock::time_point last_jpeg_preview{};
     EventRegistrationToken navigation_token{};
     EventRegistrationToken message_token{};
+    EventRegistrationToken video_resource_token{};
     std::jthread worker;
     std::unique_ptr<ProjectAutosaver> autosaver;
     std::mutex live_command_mutex;
@@ -111,6 +154,8 @@ struct AppState {
     bool live_audio_asset_written{};
     std::filesystem::path project_path;
     std::optional<transcribe::ProjectDocument> project;
+    std::optional<CalibrationCandidateSet> calibration_candidates;
+    std::optional<PendingVideoCalibration> pending_video_calibration;
     std::vector<transcribe::FingeringCorrection> manual_fingering_corrections;
     std::optional<transcribe::gui::Request> last_request;
     std::optional<transcribe::gui::Result> last_result;
@@ -120,6 +165,8 @@ struct AppState {
     std::optional<transcribe::live::TranscriptionDocument> proposal_live_document;
     transcribe::AudioBuffer live_recording;
     transcribe::AudioBuffer proposal_live_recording;
+    std::optional<transcribe::video::VideoRecordingResult> live_video_recording;
+    std::optional<transcribe::video::VideoRecordingResult> proposal_live_video_recording;
     std::string live_backend_id;
     std::string proposal_live_backend_id;
     std::optional<transcribe::live::ScoreProposal> pending_live_proposal;
@@ -156,36 +203,6 @@ struct LiveStatusMessage {
     std::string status;
 };
 
-struct LiveBridgeState {
-    explicit LiveBridgeState(std::uint32_t sample_rate)
-        : document(sample_rate), sample_rate(sample_rate) {}
-
-    std::mutex mutex;
-    std::condition_variable drained;
-    std::shared_ptr<transcribe::live::LiveTranscriptionSession> session;
-    transcribe::live::TranscriptionDocument document;
-    transcribe::live::bridge::Coalescer coalescer;
-    std::unordered_map<std::string, std::pair<int, int>> fingerings;
-    std::unordered_set<std::string> manual_note_ids;
-    std::vector<transcribe::live::LiveNote> manual_upserts;
-    std::vector<std::pair<std::string, std::uint64_t>> manual_retractions;
-    std::atomic<bool> notification_posted{false};
-    std::atomic<std::int64_t> notification_posted_at_ns{0};
-    std::atomic<bool> notification_failed{false};
-    std::atomic<bool> cancel_requested{false};
-    std::atomic<bool> shutdown_requested{false};
-    std::deque<double> ui_dispatch_samples_ms;
-    std::uint64_t ui_dispatch_sample_count{};
-    bool final_batch_applied{};
-    std::uint64_t job{};
-    std::uint32_t sample_rate{};
-    double driver_input_latency_ms{-1};
-    double callback_period_ms{};
-    transcribe::live::bridge::CaptureState capture_state{
-        transcribe::live::bridge::CaptureState::Arming};
-    std::string status{"Preparing ASIO input"};
-};
-
 struct AudioPreviewMessage {
     std::uint64_t job{};
     double offset{};
@@ -204,8 +221,11 @@ struct CompletionMessage {
     transcribe::gui::Result result;
     transcribe::gui::Request request;
     bool live_capture{};
+    bool live_degraded{};
+    std::string live_degradation_reason;
     transcribe::AudioBuffer live_recording;
     std::optional<transcribe::live::TranscriptionDocument> live_document;
+    std::optional<transcribe::video::VideoRecordingResult> live_video_recording;
     std::string live_backend_id;
     bool refinement_proposal{};
     bool refinement_applied{};
@@ -358,6 +378,21 @@ private:
     }
 };
 
+class ProjectVideoResourceRequested final
+    : public RefCountedHandler<ICoreWebView2WebResourceRequestedEventHandler> {
+public:
+    explicit ProjectVideoResourceRequested(AppState& state) : state_(state) {}
+    HRESULT STDMETHODCALLTYPE Invoke(
+        ICoreWebView2* sender,
+        ICoreWebView2WebResourceRequestedEventArgs* args) override;
+
+private:
+    const IID& interface_id() const override {
+        return IID_ICoreWebView2WebResourceRequestedEventHandler;
+    }
+    AppState& state_;
+};
+
 class WebMessageReceived final
     : public RefCountedHandler<ICoreWebView2WebMessageReceivedEventHandler> {
 public:
@@ -473,13 +508,295 @@ void post_json(AppState& state, const std::wstring& json) {
     }
 }
 
+struct PreviewImage {
+    std::uint32_t width{};
+    std::uint32_t height{};
+    std::vector<std::uint8_t> bgra;
+};
+
+std::unique_ptr<transcribe::video::VideoCaptureSource> make_video_source() {
+#ifdef TRANSCRIBE_ENABLE_VIDEO
+    return transcribe::video::make_media_foundation_video_source();
+#else
+    throw std::runtime_error("Camera capture is unavailable in this build.");
+#endif
+}
+
+PreviewImage make_preview_image(
+    const transcribe::video::CapturedVideoFrame& frame) {
+    if (!frame.handle) throw std::runtime_error("Camera returned an empty preview frame.");
+    const auto& input = *frame.handle;
+    const auto width = input.format.width;
+    const auto height = input.format.height;
+    const auto stride = static_cast<std::int64_t>(input.stride);
+    const auto row_bytes = static_cast<std::size_t>(std::abs(stride));
+    if (width == 0 || height == 0 || width > 16384 || height > 16384 ||
+        stride == 0 || row_bytes > input.bytes.size()) {
+        throw std::runtime_error("Camera preview frame dimensions or stride are invalid.");
+    }
+
+    std::size_t bytes_per_pixel = 0;
+    if (input.format.subtype == "RGB32") bytes_per_pixel = 4;
+    else if (input.format.subtype == "RGB24") bytes_per_pixel = 3;
+    else if (input.format.subtype == "YUY2") bytes_per_pixel = 2;
+    else if (input.format.subtype == "NV12") bytes_per_pixel = 1;
+    else throw std::runtime_error("Camera preview format is not supported.");
+    const auto minimum_row = input.format.subtype == "YUY2"
+        ? static_cast<std::uint64_t>((width + 1) / 2) * 4
+        : input.format.subtype == "NV12"
+            ? static_cast<std::uint64_t>((width + 1) / 2) * 2
+            : static_cast<std::uint64_t>(width) * bytes_per_pixel;
+    if (row_bytes < minimum_row ||
+        static_cast<std::uint64_t>(row_bytes) * height > input.bytes.size()) {
+        throw std::runtime_error("Camera preview frame buffer is truncated.");
+    }
+    if (input.format.subtype == "NV12" &&
+        static_cast<std::uint64_t>(row_bytes) * height +
+                static_cast<std::uint64_t>(row_bytes) * ((height + 1) / 2) >
+            input.bytes.size()) {
+        throw std::runtime_error("Camera NV12 preview frame is truncated.");
+    }
+
+    const double scale = std::min({1.0, 640.0 / width, 360.0 / height});
+    PreviewImage result;
+    result.width = std::max<std::uint32_t>(
+        1, static_cast<std::uint32_t>(std::floor(width * scale)));
+    result.height = std::max<std::uint32_t>(
+        1, static_cast<std::uint32_t>(std::floor(height * scale)));
+    result.bgra.resize(static_cast<std::size_t>(result.width) * result.height * 4);
+
+    const auto byte_at = [&](std::size_t index) {
+        return std::to_integer<std::uint8_t>(input.bytes[index]);
+    };
+    const auto clamp = [](int value) {
+        return static_cast<std::uint8_t>(std::clamp(value, 0, 255));
+    };
+    const auto row_index = [&](std::uint32_t y) {
+        return stride < 0 ? height - 1 - y : y;
+    };
+    for (std::uint32_t y = 0; y < result.height; ++y) {
+        const auto source_y = std::min(
+            height - 1, static_cast<std::uint32_t>(
+                static_cast<std::uint64_t>(y) * height / result.height));
+        const auto row = static_cast<std::size_t>(row_index(source_y)) * row_bytes;
+        for (std::uint32_t x = 0; x < result.width; ++x) {
+            const auto source_x = std::min(
+                width - 1, static_cast<std::uint32_t>(
+                    static_cast<std::uint64_t>(x) * width / result.width));
+            int blue{}, green{}, red{};
+            if (input.format.subtype == "RGB32" ||
+                input.format.subtype == "RGB24") {
+                const auto pixel = row + static_cast<std::size_t>(source_x) *
+                    (input.format.subtype == "RGB32" ? 4 : 3);
+                blue = byte_at(pixel);
+                green = byte_at(pixel + 1);
+                red = byte_at(pixel + 2);
+            } else {
+                int luminance{}, u{}, v{};
+                if (input.format.subtype == "YUY2") {
+                    const auto pair = row + static_cast<std::size_t>(source_x / 2) * 4;
+                    luminance = byte_at(pair + (source_x % 2 ? 2 : 0));
+                    u = byte_at(pair + 1);
+                    v = byte_at(pair + 3);
+                } else {
+                    const auto chroma_base = row_bytes * height +
+                        static_cast<std::size_t>(source_y / 2) * row_bytes +
+                        static_cast<std::size_t>(source_x / 2) * 2;
+                    luminance = byte_at(row + source_x);
+                    u = byte_at(chroma_base);
+                    v = byte_at(chroma_base + 1);
+                }
+                const int c = std::max(0, luminance - 16);
+                const int d = u - 128;
+                const int e = v - 128;
+                blue = (298 * c + 516 * d + 128) >> 8;
+                green = (298 * c - 100 * d - 208 * e + 128) >> 8;
+                red = (298 * c + 409 * e + 128) >> 8;
+            }
+            const auto target = (static_cast<std::size_t>(y) * result.width + x) * 4;
+            result.bgra[target] = clamp(blue);
+            result.bgra[target + 1] = clamp(green);
+            result.bgra[target + 2] = clamp(red);
+            result.bgra[target + 3] = 255;
+        }
+    }
+    return result;
+}
+
+std::string base64_encode(const std::uint8_t* bytes, std::size_t size) {
+    constexpr char alphabet[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string result;
+    result.reserve(((size + 2) / 3) * 4);
+    for (std::size_t i = 0; i < size; i += 3) {
+        const auto first = bytes[i];
+        const auto second = i + 1 < size ? bytes[i + 1] : 0;
+        const auto third = i + 2 < size ? bytes[i + 2] : 0;
+        result += alphabet[first >> 2];
+        result += alphabet[((first & 3) << 4) | (second >> 4)];
+        result += i + 1 < size ? alphabet[((second & 15) << 2) | (third >> 6)] : '=';
+        result += i + 2 < size ? alphabet[third & 63] : '=';
+    }
+    return result;
+}
+
+std::string jpeg_preview(const PreviewImage& image) {
+    Microsoft::WRL::ComPtr<IWICImagingFactory> factory;
+    HRESULT result = CoCreateInstance(CLSID_WICImagingFactory, nullptr,
+        CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&factory));
+    if (FAILED(result)) throw std::runtime_error("Could not initialize JPEG preview encoding.");
+    Microsoft::WRL::ComPtr<IWICBitmap> bitmap;
+    result = factory->CreateBitmapFromMemory(
+        image.width, image.height, GUID_WICPixelFormat32bppBGRA,
+        image.width * 4, static_cast<UINT>(image.bgra.size()),
+        const_cast<BYTE*>(image.bgra.data()), &bitmap);
+    if (FAILED(result)) throw std::runtime_error("Could not prepare the JPEG preview frame.");
+    Microsoft::WRL::ComPtr<IWICFormatConverter> converter;
+    result = factory->CreateFormatConverter(&converter);
+    if (FAILED(result)) throw std::runtime_error("Could not prepare the JPEG preview converter.");
+    result = converter->Initialize(bitmap.Get(), GUID_WICPixelFormat24bppBGR,
+        WICBitmapDitherTypeNone, nullptr, 0.0, WICBitmapPaletteTypeCustom);
+    if (FAILED(result)) throw std::runtime_error("Could not convert the JPEG preview frame.");
+    Microsoft::WRL::ComPtr<IStream> stream;
+    result = CreateStreamOnHGlobal(nullptr, TRUE, &stream);
+    if (FAILED(result)) throw std::runtime_error("Could not allocate JPEG preview memory.");
+    Microsoft::WRL::ComPtr<IWICBitmapEncoder> encoder;
+    result = factory->CreateEncoder(GUID_ContainerFormatJpeg, nullptr, &encoder);
+    if (FAILED(result)) throw std::runtime_error("Could not create the JPEG preview encoder.");
+    result = encoder->Initialize(stream.Get(), WICBitmapEncoderNoCache);
+    if (FAILED(result)) throw std::runtime_error("Could not initialize the JPEG preview encoder.");
+    Microsoft::WRL::ComPtr<IWICBitmapFrameEncode> frame;
+    result = encoder->CreateNewFrame(&frame, nullptr);
+    if (FAILED(result)) throw std::runtime_error("Could not create the JPEG preview frame.");
+    result = frame->Initialize(nullptr);
+    if (FAILED(result)) throw std::runtime_error("Could not initialize the JPEG preview frame.");
+    result = frame->SetSize(image.width, image.height);
+    if (FAILED(result)) throw std::runtime_error("Could not size the JPEG preview frame.");
+    WICPixelFormatGUID pixel_format = GUID_WICPixelFormat24bppBGR;
+    result = frame->SetPixelFormat(&pixel_format);
+    if (FAILED(result)) throw std::runtime_error("Could not set the JPEG preview pixel format.");
+    result = frame->WriteSource(converter.Get(), nullptr);
+    if (FAILED(result)) throw std::runtime_error("Could not encode the JPEG preview frame.");
+    result = frame->Commit();
+    if (FAILED(result)) throw std::runtime_error("Could not finalize the JPEG preview frame.");
+    result = encoder->Commit();
+    if (FAILED(result)) throw std::runtime_error("Could not finalize the JPEG preview.");
+    HGLOBAL memory{};
+    result = GetHGlobalFromStream(stream.Get(), &memory);
+    if (FAILED(result) || !memory) throw std::runtime_error("Could not read the JPEG preview.");
+    STATSTG stream_info{};
+    result = stream->Stat(&stream_info, STATFLAG_NONAME);
+    if (FAILED(result) || stream_info.cbSize.QuadPart == 0 ||
+        stream_info.cbSize.QuadPart > GlobalSize(memory)) {
+        throw std::runtime_error("Could not determine the JPEG preview size.");
+    }
+    const auto size = static_cast<std::size_t>(stream_info.cbSize.QuadPart);
+    const auto* data = static_cast<const std::uint8_t*>(GlobalLock(memory));
+    if (!data || size == 0) throw std::runtime_error("The JPEG preview is empty.");
+    const auto encoded = base64_encode(data, size);
+    GlobalUnlock(memory);
+    return encoded;
+}
+
+bool post_shared_preview(AppState& state, const PreviewImage& image) {
+    Microsoft::WRL::ComPtr<ICoreWebView2Environment12> environment;
+    Microsoft::WRL::ComPtr<ICoreWebView2_17> webview;
+    if (FAILED(state.environment->QueryInterface(
+            IID_ICoreWebView2Environment12,
+            reinterpret_cast<void**>(environment.GetAddressOf()))) ||
+        FAILED(state.webview->QueryInterface(
+            IID_ICoreWebView2_17,
+            reinterpret_cast<void**>(webview.GetAddressOf())))) {
+        return false;
+    }
+    Microsoft::WRL::ComPtr<ICoreWebView2SharedBuffer> buffer;
+    const auto size = static_cast<UINT64>(image.bgra.size());
+    if (FAILED(environment->CreateSharedBuffer(size, &buffer))) return false;
+    BYTE* memory{};
+    if (FAILED(buffer->get_Buffer(&memory)) || !memory) return false;
+    std::memcpy(memory, image.bgra.data(), image.bgra.size());
+    const auto metadata = L"{\"type\":\"camera-preview\",\"width\":" +
+        std::to_wstring(image.width) + L",\"height\":" +
+        std::to_wstring(image.height) + L"}";
+    return SUCCEEDED(webview->PostSharedBufferToScript(
+        buffer.Get(), COREWEBVIEW2_SHARED_BUFFER_ACCESS_READ_ONLY,
+        metadata.c_str()));
+}
+
+std::wstring camera_devices_json(
+    const std::vector<transcribe::video::VideoDeviceInfo>& devices) {
+    std::wostringstream json;
+    json << L"{\"type\":\"camera-devices\",\"devices\":[";
+    constexpr std::array<std::string_view, 4> preview_formats{
+        "RGB32", "RGB24", "YUY2", "NV12"};
+    for (std::size_t i = 0; i < devices.size(); ++i) {
+        if (i) json << L',';
+        const auto& device = devices[i];
+        json << L"{\"id\":\"" << json_escape(from_utf8(device.id))
+             << L"\",\"name\":\"" << json_escape(from_utf8(device.name))
+             << L"\",\"formats\":[";
+        bool first_format = true;
+        for (const auto& value : device.supported_formats) {
+            if (std::find(preview_formats.begin(), preview_formats.end(),
+                          value.subtype) == preview_formats.end()) continue;
+            if (!first_format) json << L',';
+            first_format = false;
+            json << L"{\"width\":" << value.width
+                 << L",\"height\":" << value.height
+                 << L",\"fps\":" << value.frames_per_second
+                 << L",\"subtype\":\"" << json_escape(from_utf8(value.subtype))
+                 << L"\"}";
+        }
+        json << L"]}";
+    }
+    json << L"]}";
+    return json.str();
+}
+
+void stop_camera_preview(AppState& state, bool notify = true) {
+    if (state.preview_source) state.preview_source->stop();
+    state.preview_source.reset();
+    if (IsWindow(state.window)) KillTimer(state.window, camera_preview_timer);
+    if (notify) {
+        post_json(state, L"{\"type\":\"camera-preview-status\",\"running\":false,"
+                          L"\"transport\":\"Preview stopped\","
+                          L"\"status\":\"Camera preview stopped.\"}");
+    }
+}
+
+void publish_camera_preview(AppState& state) {
+    if (!state.preview_source) return;
+    const auto frame = state.preview_source->take_preview_latest();
+    if (!frame) return;
+    const auto image = make_preview_image(*frame);
+    if (state.preview_shared_buffer_available &&
+        post_shared_preview(state, image)) {
+        return;
+    }
+    if (state.preview_shared_buffer_available && !state.preview_fallback_notified) {
+        state.preview_fallback_notified = true;
+        SetTimer(state.window, camera_preview_timer, 500, nullptr);
+        post_json(state, L"{\"type\":\"camera-preview-status\",\"running\":true,"
+            L"\"transport\":\"Reduced JPEG preview · 2 fps\","
+            L"\"status\":\"Reduced preview: shared buffers are unavailable; JPEG updates are limited to 2 fps.\"}");
+    }
+    state.preview_shared_buffer_available = false;
+    const auto now = std::chrono::steady_clock::now();
+    if (state.last_jpeg_preview.time_since_epoch().count() != 0 &&
+        now - state.last_jpeg_preview < std::chrono::milliseconds(500)) return;
+    state.last_jpeg_preview = now;
+    const auto jpeg = jpeg_preview(image);
+    post_json(state, L"{\"type\":\"camera-preview\",\"jpeg\":\"" +
+        from_utf8(jpeg) + L"\"}");
+}
+
 void post_live_status_json(
     AppState& state, std::uint64_t job,
     transcribe::live::bridge::CaptureState capture_state,
     std::string_view status) {
     std::wostringstream json;
     json << L"{\"type\":\"live-status\",\"version\":"
-         << transcribe::live::bridge::protocol_version
+         << transcribe::live::bridge::control_protocol_version
          << L",\"job\":" << job << L",\"state\":\""
          << from_utf8(std::string(
                 transcribe::live::bridge::capture_state_name(capture_state)))
@@ -778,6 +1095,10 @@ std::wstring live_metrics_json(
          << L",\"analysis_window\":" << summary(metrics.algorithmic_latency)
          << L",\"ui_dispatch\":" << summary(ui_dispatch)
          << L",\"overloaded\":" << (metrics.overloaded ? L"true" : L"false")
+         << L",\"overload_observed\":"
+         << (metrics.overload_observed ? L"true" : L"false")
+         << L",\"loss_observed\":" << (metrics.loss_observed ? L"true" : L"false")
+         << L",\"degraded_reasons\":" << metrics.degraded_reasons
          << L",\"input_queue_capacity\":" << metrics.input_queue_capacity
          << L",\"input_queue_depth\":" << metrics.input_queue_depth
          << L",\"input_queue_high_water\":" << metrics.input_queue_high_water
@@ -796,7 +1117,37 @@ std::wstring live_metrics_json(
          << L",\"target_stabilized_seconds\":" << metrics.target_stabilized_seconds
          << L",\"blocks_refused\":" << metrics.blocks_refused
          << L",\"events_dropped\":" << metrics.events_dropped
-         << L",\"gap_frames\":" << metrics.gap_frames << L'}';
+         << L",\"gap_frames\":" << metrics.gap_frames
+         << L",\"video\":";
+    if (metrics.video) {
+        const auto& video = *metrics.video;
+        json << L"{\"active\":" << (video.active ? L"true" : L"false")
+             << L",\"degraded\":" << (video.degraded ? L"true" : L"false")
+             << L",\"width\":" << video.width
+             << L",\"height\":" << video.height
+             << L",\"nominal_fps\":" << video.nominal_fps
+             << L",\"measured_fps\":" << video.measured_fps
+             << L",\"recording_drops\":" << video.recording_drops
+             << L",\"preview_skips\":" << video.preview_skips
+             << L",\"segments\":" << video.segment_count
+             << L",\"synchronization_observations\":"
+             << video.synchronization_observations
+             << L",\"encoder_state\":\""
+             << json_escape(from_utf8(video.encoder_state))
+             << L"\",\"mapping_provenance\":\""
+             << json_escape(from_utf8(video.mapping_provenance))
+             << L"\",\"mapping_residual_seconds\":";
+        if (video.mapping_residual_seconds) {
+            json << *video.mapping_residual_seconds;
+        } else {
+            json << L"null";
+        }
+        json << L",\"status\":\""
+             << json_escape(from_utf8(video.status)) << L"\"}";
+    } else {
+        json << L"null";
+    }
+    json << L'}';
     return json.str();
 }
 
@@ -860,7 +1211,36 @@ std::wstring live_bridge_message_json(
          << L",\"coalesced_events_dropped\":"
          << message.coalesced_events_dropped
          << L",\"metrics\":" << live_metrics_json(message.metrics, ui_dispatch)
-         << L",\"status\":{\"state\":\""
+         << L",\"video\":";
+    if (message.video) {
+        const auto& video = *message.video;
+        json << L"{\"active\":" << (video.active ? L"true" : L"false")
+             << L",\"degraded\":" << (video.degraded ? L"true" : L"false")
+             << L",\"width\":" << video.width
+             << L",\"height\":" << video.height
+             << L",\"nominal_fps\":" << video.nominal_fps
+             << L",\"measured_fps\":" << video.measured_fps
+             << L",\"recording_drops\":" << video.recording_drops
+             << L",\"preview_skips\":" << video.preview_skips
+             << L",\"segments\":" << video.segment_count
+             << L",\"synchronization_observations\":"
+             << video.synchronization_observations
+             << L",\"encoder_state\":\""
+             << json_escape(from_utf8(video.encoder_state))
+             << L"\",\"mapping_provenance\":\""
+             << json_escape(from_utf8(video.mapping_provenance))
+             << L"\",\"mapping_residual_seconds\":";
+        if (video.mapping_residual_seconds) {
+            json << *video.mapping_residual_seconds;
+        } else {
+            json << L"null";
+        }
+        json << L",\"status\":\""
+             << json_escape(from_utf8(video.status)) << L"\"}";
+    } else {
+        json << L"null";
+    }
+    json << L",\"status\":{\"state\":\""
     << from_utf8(std::string(
            transcribe::live::bridge::capture_state_name(message.state)))
          << L"\",\"message\":\"" << json_escape(from_utf8(message.status)) << L"\"}"
@@ -1370,6 +1750,7 @@ std::wstring fingering_json(const transcribe::FingeringResult& fingering) {
              << L",\"repeated_strings\":" << cost.repeated_strings
              << L",\"string_crossings\":" << cost.string_crossings
              << L",\"awkward_transitions\":" << cost.awkward_transitions
+             << L",\"visual_disagreement\":" << cost.visual_disagreement
              << L",\"unassigned_notes\":" << cost.unassigned_notes << L'}';
     };
     std::wostringstream json;
@@ -1391,7 +1772,9 @@ std::wstring fingering_json(const transcribe::FingeringResult& fingering) {
              << L",\"fret\":" << note.position.fret
              << L",\"playable\":" << (note.playable ? L"true" : L"false")
              << L",\"ambiguous\":" << (note.ambiguous ? L"true" : L"false")
-             << L",\"performed_position_unknown\":true,\"calibrated_fingering_confidence\":null"
+             << L",\"performed_position_unknown\":"
+             << (note.performed_position_unknown ? L"true" : L"false")
+             << L",\"calibrated_fingering_confidence\":null"
              << L",\"manual\":"
              << (note.position.manually_corrected ? L"true" : L"false")
              << L",\"explanation\":\"" << json_escape(from_utf8(note.explanation)) << L"\""
@@ -1407,6 +1790,53 @@ std::wstring fingering_json(const transcribe::FingeringResult& fingering) {
             const auto& position = note.playable_positions[i];
             json << L"{\"string\":" << position.string_number
                  << L",\"fret\":" << position.fret << L'}';
+        }
+        json << L"],\"visual_observations\":[";
+        for (std::size_t i = 0; i < note.visual_observations.size(); ++i) {
+            if (i) json << L',';
+            const auto& observation = note.visual_observations[i];
+            json << L"{\"id\":\"" << json_escape(from_utf8(observation.id))
+                 << L"\",\"video_id\":\""
+                 << json_escape(from_utf8(observation.video_id))
+                 << L"\",\"epoch\":\"" << observation.epoch
+                 << L"\",\"first_frame\":\"" << observation.first_frame
+                 << L"\",\"last_frame\":\"" << observation.last_frame
+                 << L"\",\"source\":\""
+                 << json_escape(from_utf8(observation.source))
+                 << L"\",\"state\":\"";
+            switch (observation.state) {
+            case transcribe::VisualFingeringObservationState::Visible:
+                json << L"visible";
+                break;
+            case transcribe::VisualFingeringObservationState::Occluded:
+                json << L"occluded";
+                break;
+            case transcribe::VisualFingeringObservationState::Unknown:
+                json << L"unknown";
+                break;
+            }
+            json << L"\",\"candidates\":[";
+            for (std::size_t candidate_index = 0;
+                 candidate_index < observation.candidates.size(); ++candidate_index) {
+                if (candidate_index) json << L',';
+                const auto& candidate = observation.candidates[candidate_index];
+                json << L"{\"string\":" << candidate.string_number
+                     << L",\"fret\":" << candidate.fret
+                     << L",\"raw_score\":";
+                if (candidate.raw_score) json << *candidate.raw_score;
+                else json << L"null";
+                json << L'}';
+            }
+            json << L"]}";
+        }
+        json << L"],\"rejected_visual_candidates\":[";
+        for (std::size_t i = 0; i < note.rejected_visual_candidates.size(); ++i) {
+            if (i) json << L',';
+            const auto& rejected = note.rejected_visual_candidates[i];
+            json << L"{\"observation_id\":\""
+                 << json_escape(from_utf8(rejected.observation_id))
+                 << L"\",\"string\":" << rejected.candidate.string_number
+                 << L",\"fret\":" << rejected.candidate.fret << L'}';
         }
         json << L"],\"candidates\":[";
         for (std::size_t candidate_index = 0;
@@ -1456,7 +1886,12 @@ std::wstring result_json(const CompletionMessage& completion) {
                L"\",\"cancelled\":" +
                std::wstring(completion.cancelled ? L"true" : L"false") +
                L",\"live_capture\":" +
-               std::wstring(completion.live_capture ? L"true" : L"false") + L"}";
+               std::wstring(completion.live_capture ? L"true" : L"false") +
+               L",\"degraded\":" +
+               std::wstring(completion.live_degraded ? L"true" : L"false") +
+               L",\"degradation_reason\":\"" +
+               json_escape(from_utf8_lossy(completion.live_degradation_reason)) +
+               L"\"}";
     }
 
     const auto& metadata = completion.result.metadata;
@@ -1509,6 +1944,23 @@ std::wstring result_json(const CompletionMessage& completion) {
          << (completion.live_capture ? L"true" : L"false")
          << L",\"backend_id\":\""
          << json_escape(from_utf8(completion.live_backend_id)) << L"\"";
+    json << L",\"degraded\":"
+         << (completion.live_degraded ? L"true" : L"false")
+         << L",\"degradation_reason\":\""
+         << json_escape(from_utf8_lossy(completion.live_degradation_reason))
+         << L"\"";
+    if (completion.live_video_recording) {
+        json << L",\"video_recording\":{\"degraded\":"
+             << (completion.live_video_recording->degraded ? L"true" : L"false")
+             << L",\"completed\":"
+             << (completion.live_video_recording->completed ? L"true" : L"false")
+             << L",\"recording_drops\":"
+             << completion.live_video_recording->recording_drops
+             << L",\"error\":\""
+             << json_escape(from_utf8_lossy(
+                    completion.live_video_recording->error))
+             << L"\"}";
+    }
     if (completion.request.retain_review_evidence) {
         json << L",\"review\":" << score_review_json(completion.result.score)
              << L",\"review_evidence_truncated\":"
@@ -1710,6 +2162,11 @@ std::string field(const std::unordered_map<std::string, std::string>& fields,
     return found == fields.end() ? std::string{} : found->second;
 }
 
+std::string field(const std::unordered_map<std::string, std::string>& fields,
+                  const std::string& name) {
+    return field(fields, name.c_str());
+}
+
 std::array<int, 6> guitar_tuning(const std::string& name) {
     if (name == "standard") return {64, 59, 55, 50, 45, 40};
     if (name == "drop-d") return {64, 59, 55, 50, 45, 38};
@@ -1838,6 +2295,8 @@ void capture_project_settings(transcribe::ProjectDocument& project,
     analysis.bounded_inference = request.bounded_inference;
     analysis.maximum_fret = request.guitar_tab_options.maximum_fret;
     analysis.preferred_position = request.guitar_tab_options.preferred_position;
+    analysis.visual_disagreement_cost =
+        request.guitar_tab_options.search.visual_disagreement_cost;
     analysis.fingering_alternatives = request.guitar_tab_options.search.maximum_alternatives;
     if (!request.model_path.empty())
         analysis.model_reference = path_utf8(std::filesystem::absolute(request.model_path));
@@ -1859,7 +2318,7 @@ void capture_project_alternatives(transcribe::ProjectDocument& project,
         saved.cost_components = {item.cost.fret_height, item.cost.preferred_position,
             item.cost.hand_movement, item.cost.string_preference, item.cost.chord_stretch,
             item.cost.unassigned_notes, item.cost.repeated_strings, item.cost.string_crossings,
-            item.cost.awkward_transitions};
+            item.cost.awkward_transitions, item.cost.visual_disagreement};
         for (const auto& position : item.positions) {
             if (position.string_number > 0 && position.fret >= 0 &&
                 position.note_index < project.score.notes.size())
@@ -1999,6 +2458,31 @@ std::wstring project_summary(const transcribe::ProjectDocument& project) {
     return summary.str();
 }
 
+std::wstring project_video_availability(
+    transcribe::ProjectVideoAvailability availability) {
+    using transcribe::ProjectVideoAvailability;
+    switch (availability) {
+    case ProjectVideoAvailability::Available: return L"available";
+    case ProjectVideoAvailability::Missing: return L"missing";
+    case ProjectVideoAvailability::NotRegularFile: return L"not-regular-file";
+    case ProjectVideoAvailability::IdentityMismatch: return L"identity-mismatch";
+    case ProjectVideoAvailability::Unavailable: return L"unavailable";
+    }
+    return L"unavailable";
+}
+
+std::wstring project_video_mapping_provenance(
+    transcribe::media::ClockMappingProvenance provenance) {
+    using transcribe::media::ClockMappingProvenance;
+    switch (provenance) {
+    case ClockMappingProvenance::Unestimated: return L"unestimated";
+    case ClockMappingProvenance::ArrivalTimeEstimate: return L"arrival-time-estimate";
+    case ClockMappingProvenance::CalibrationEvent: return L"calibration-event";
+    case ClockMappingProvenance::ManualAdjustment: return L"manual-adjustment";
+    }
+    return L"unestimated";
+}
+
 std::wstring project_summary_json(const transcribe::ProjectDocument& project,
                                   const std::filesystem::path& path) {
     std::wstring tuning_preset = L"custom";
@@ -2021,7 +2505,9 @@ std::wstring project_summary_json(const transcribe::ProjectDocument& project,
     }
 
     std::wostringstream json;
+    json << std::setprecision(17);
     json << L"{\"project_path\":\"" << json_escape(path.wstring())
+         << L"\",\"id\":\"" << json_escape(from_utf8(project.id))
          << L"\",\"title\":\"" << json_escape(from_utf8(project.title))
          << L"\",\"score_revision\":" << project.score.revision
          << L",\"summary\":\"" << json_escape(project_summary(project))
@@ -2068,6 +2554,8 @@ std::wstring project_summary_json(const transcribe::ProjectDocument& project,
          << L",\"minimum_rhythm_evidence\":" << project.analysis.minimum_rhythm_evidence
          << L",\"retain_review_evidence\":" << (project.analysis.retain_review_evidence ? L"true" : L"false")
          << L",\"bounded_inference\":" << (project.analysis.bounded_inference ? L"true" : L"false")
+         << L",\"visual_disagreement_cost\":"
+         << project.analysis.visual_disagreement_cost
          << L"}";
     const auto annotation = std::find_if(project.annotations.begin(), project.annotations.end(),
         [](const auto& item) { return item.id == "project-notes"; });
@@ -2081,7 +2569,7 @@ std::wstring project_summary_json(const transcribe::ProjectDocument& project,
     bool first = true;
     for (const auto& status : project.exports) {
         if (status.format != "musicxml" && status.format != "tablature" &&
-            status.format != "midi") {
+            status.format != "midi" && status.format != "json") {
             continue;
         }
         if (!first) json << L',';
@@ -2091,7 +2579,191 @@ std::wstring project_summary_json(const transcribe::ProjectDocument& project,
         json << L'"' << field_name << L"\":\""
              << json_escape(from_utf8(status.path)) << L'"';
     }
-    json << L"}}";
+    json << L"},\"videos\":[";
+    for (std::size_t video_index = 0;
+         video_index < project.videos.size(); ++video_index) {
+        if (video_index) json << L',';
+        const auto& video = project.videos[video_index];
+        const auto status = transcribe::inspect_project_video(video, path);
+        const auto availability = project_video_availability(status.availability);
+        const auto source_url =
+            status.availability ==
+                    transcribe::ProjectVideoAvailability::Available
+                ? std::wstring(project_video_resource_prefix) +
+                      std::to_wstring(video_index)
+                : std::wstring{};
+        json << L"{\"id\":\"" << json_escape(from_utf8(video.id))
+             << L"\",\"asset_index\":" << video_index
+             << L",\"availability\":\"" << availability
+             << L"\",\"available\":"
+             << (status.availability ==
+                         transcribe::ProjectVideoAvailability::Available
+                     ? L"true" : L"false")
+             << L",\"status_message\":\""
+             << json_escape(from_utf8_lossy(status.message))
+             << L"\",\"camera_description\":\""
+             << (video.camera_description
+                     ? json_escape(from_utf8(*video.camera_description)) : L"")
+             << L"\",\"container\":\""
+             << json_escape(from_utf8(video.container))
+             << L"\",\"duration_seconds\":" << video.duration_seconds
+             << L",\"nominal_fps\":" << video.nominal_fps
+             << L",\"frame_count\":" << video.frame_count
+             << L",\"width\":" << video.width
+             << L",\"height\":" << video.height
+             << L",\"source_url\":\"" << json_escape(source_url)
+             << L"\",\"fretboard_calibration\":";
+        if (video.fretboard_calibration) {
+            const auto& calibration = *video.fretboard_calibration;
+            const auto point = [&json](std::wstring_view name,
+                                       const transcribe::ProjectFretboardPoint& value) {
+                json << L",\"" << name << L"\":{\"x\":" << value.x
+                     << L",\"y\":" << value.y << L'}';
+            };
+            json << L"{\"reference_epoch\":\"" << calibration.reference_epoch
+                 << L"\",\"reference_frame\":\"" << calibration.reference_frame
+                 << L"\",\"reference_fret\":" << calibration.reference_fret
+                 << L",\"string_count\":" << calibration.string_count;
+            point(L"nut_bass_edge", calibration.nut_bass_edge);
+            point(L"nut_treble_edge", calibration.nut_treble_edge);
+            point(L"reference_treble_edge", calibration.reference_treble_edge);
+            point(L"reference_bass_edge", calibration.reference_bass_edge);
+            json << L'}';
+        } else {
+            json << L"null";
+        }
+        json << L",\"segments\":[";
+        std::uint64_t file_frame_offset = 0;
+        for (std::size_t segment_index = 0;
+             segment_index < video.segments.size(); ++segment_index) {
+            if (segment_index) json << L',';
+            const auto& segment = video.segments[segment_index];
+            std::unordered_set<std::uint64_t> gap_frames;
+            for (const auto& gap : video.gaps) {
+                if (gap.epoch == segment.epoch &&
+                    gap.frame_index >= segment.first_frame &&
+                    gap.frame_index - segment.first_frame < segment.frame_count) {
+                    gap_frames.insert(gap.frame_index);
+                }
+            }
+            const auto gap_count = static_cast<std::uint64_t>(gap_frames.size());
+            const auto encoded_frames =
+                segment.frame_count >= gap_count
+                    ? segment.frame_count - gap_count : 0;
+            const auto& mapping = segment.clock_mapping;
+            json << L"{\"stream_id\":\""
+                 << json_escape(from_utf8(segment.stream_id))
+                 << L"\",\"epoch\":\"" << segment.epoch
+                 << L"\",\"first_frame\":\"" << segment.first_frame
+                 << L"\",\"frame_count\":\"" << segment.frame_count
+                 << L"\",\"first_presentation_time_ns\":\""
+                 << segment.first_presentation_time.count()
+                 << L"\",\"last_presentation_time_ns\":\""
+                 << segment.last_presentation_time.count()
+                 << L"\",\"file_frame_offset\":\"" << file_frame_offset
+                 << L"\",\"mapping\":{\"provenance\":\""
+                 << project_video_mapping_provenance(mapping.provenance)
+                 << L"\",\"stream_origin_ns\":\""
+                 << mapping.stream_origin.count()
+                 << L"\",\"valid_stream_start_ns\":\""
+                 << mapping.valid_stream_start.count()
+                 << L"\",\"valid_stream_end_ns\":\""
+                 << mapping.valid_stream_end.count()
+                 << L"\",\"audio_time_at_stream_origin_seconds\":"
+                 << mapping.audio_time_at_stream_origin_seconds
+                 << L",\"valid_audio_start_seconds\":"
+                 << mapping.valid_audio_start_seconds
+                 << L",\"valid_audio_end_seconds\":"
+                 << mapping.valid_audio_end_seconds
+                 << L",\"drift_ppm\":" << mapping.drift_ppm
+                 << L",\"residual_error_seconds\":";
+            if (mapping.residual_error_seconds) {
+                json << *mapping.residual_error_seconds;
+            } else {
+                json << L"null";
+            }
+            json << L"},\"manual_can_undo\":"
+                 << (segment.manual_adjustment_prior ? L"true" : L"false")
+                 << L",\"calibration\":";
+            if (segment.calibration) {
+                const auto& calibration = *segment.calibration;
+                json << L"{\"audio_sample_rate\":" << calibration.audio_sample_rate
+                     << L",\"drift_estimated\":"
+                     << (calibration.drift_estimated ? L"true" : L"false")
+                     << L",\"audio_uncertainty_seconds\":"
+                     << calibration.audio_onset_uncertainty_seconds
+                     << L",\"events\":[";
+                for (std::size_t event_index = 0;
+                     event_index < calibration.events.size(); ++event_index) {
+                    if (event_index) json << L',';
+                    const auto& event = calibration.events[event_index];
+                    json << L"{\"audio_frame\":\"" << event.audio_frame
+                         << L"\",\"video_frame\":\"" << event.video_frame
+                         << L"\",\"audio_seconds\":"
+                         << static_cast<double>(event.audio_frame) /
+                                calibration.audio_sample_rate
+                         << L",\"residual_seconds\":" << event.residual_seconds
+                         << L'}';
+                }
+                json << L"]}";
+            } else {
+                json << L"null";
+            }
+            json << L'}';
+            file_frame_offset += encoded_frames;
+        }
+        json << L"],\"gaps\":[";
+        for (std::size_t gap_index = 0;
+             gap_index < video.gaps.size(); ++gap_index) {
+            if (gap_index) json << L',';
+            const auto& gap = video.gaps[gap_index];
+            json << L"{\"epoch\":\"" << gap.epoch
+                 << L"\",\"frame_index\":\"" << gap.frame_index
+                 << L"\",\"kind\":\""
+                 << (gap.kind == transcribe::ProjectVideoGapKind::DroppedFrame
+                         ? L"dropped-frame" : L"discontinuity")
+                 << L"\"}";
+        }
+        json << L"]}";
+    }
+    json << L"],\"visual_fingering_observations\":[";
+    for (std::size_t index = 0;
+         index < project.visual_fingering_observations.size(); ++index) {
+        if (index) json << L',';
+        const auto& observation = project.visual_fingering_observations[index];
+        json << L"{\"id\":\"" << json_escape(from_utf8(observation.id))
+             << L"\",\"note_id\":\"" << json_escape(from_utf8(observation.note_id))
+             << L"\",\"video_id\":\"" << json_escape(from_utf8(observation.video_id))
+             << L"\",\"epoch\":\"" << observation.epoch
+             << L"\",\"first_frame\":\"" << observation.first_frame
+             << L"\",\"last_frame\":\"" << observation.last_frame
+             << L"\",\"source\":\"" << json_escape(from_utf8(observation.source))
+             << L"\",\"state\":\"";
+        switch (observation.state) {
+        case transcribe::VisualFingeringObservationState::Visible:
+            json << L"visible";
+            break;
+        case transcribe::VisualFingeringObservationState::Occluded:
+            json << L"occluded";
+            break;
+        case transcribe::VisualFingeringObservationState::Unknown:
+            json << L"unknown";
+            break;
+        }
+        json << L"\",\"candidates\":[";
+        for (std::size_t candidate_index = 0;
+             candidate_index < observation.candidates.size(); ++candidate_index) {
+            if (candidate_index) json << L',';
+            const auto& candidate = observation.candidates[candidate_index];
+            json << L"{\"string\":" << candidate.string_number
+                 << L",\"fret\":" << candidate.fret << L",\"raw_score\":";
+            if (candidate.raw_score) json << *candidate.raw_score;
+            else json << L"null";
+            json << L'}';
+        }
+        json << L"]}";
+    }
+    json << L"]}";
     return json.str();
 }
 
@@ -2130,6 +2802,18 @@ transcribe::gui::Request request_for_project(
     request.guitar_tab_options.string_tuning = project.score.instrument.tuning;
     request.guitar_tab_options.maximum_fret = project.analysis.maximum_fret;
     request.guitar_tab_options.preferred_position = project.analysis.preferred_position;
+    request.guitar_tab_options.search.visual_disagreement_cost =
+        project.analysis.visual_disagreement_cost;
+    for (const auto& observation : project.visual_fingering_observations) {
+        const auto note = std::find_if(
+            project.score.notes.begin(), project.score.notes.end(),
+            [&observation](const auto& item) { return item.id == observation.note_id; });
+        if (note != project.score.notes.end()) {
+            request.guitar_tab_options.search.visual_observations.push_back({
+                static_cast<std::size_t>(std::distance(
+                    project.score.notes.begin(), note)), observation});
+        }
+    }
     for (std::size_t index = 0; index < project.score.notes.size(); ++index) {
         const auto& note = project.score.notes[index];
         const auto tab = std::find_if(project.score.tab_notes.begin(),
@@ -2209,7 +2893,8 @@ transcribe::gui::Result result_for_project(
         for (const auto& saved : project.fingering_alternatives) {
             transcribe::FingeringAlternative alternative;
             const auto& c = saved.cost_components;
-            alternative.cost = {c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8]};
+            alternative.cost = {
+                c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7], c[8], c[9]};
             for (std::size_t index = 0; index < project.score.notes.size(); ++index)
                 alternative.positions.push_back({index, 0, -1, false, std::nullopt});
             for (const auto& position : saved.positions) {
@@ -2229,10 +2914,11 @@ void browse_for_path(AppState& state, const std::string& field_name,
                      const std::wstring& current_value) {
     if (field_name != "input" && field_name != "isolated" && field_name != "model" &&
         field_name != "musicxml" && field_name != "tab" && field_name != "midi" &&
-        field_name != "json" &&
+        field_name != "json" && field_name != "video" &&
         field_name != "project-open" && field_name != "project-save" &&
         field_name != "project-copy" && field_name != "project-portable" &&
-        field_name != "project-relink") {
+        field_name != "project-relink" &&
+        field_name != "project-video-relink") {
         throw std::invalid_argument("Unknown file picker field.");
     }
 
@@ -2242,12 +2928,15 @@ void browse_for_path(AppState& state, const std::string& field_name,
     }
     const bool save = field_name == "musicxml" || field_name == "tab" ||
                       field_name == "midi" || field_name == "json" ||
+                      field_name == "video" ||
                       field_name == "project-save" ||
                       field_name == "project-copy" || field_name == "project-portable";
     const wchar_t* filter = nullptr;
     const wchar_t* extension = nullptr;
     if (field_name == "isolated") {
         filter = L"Aligned wave audio (*.wav)\0*.wav\0\0";
+    } else if (field_name == "project-video-relink") {
+        filter = L"MP4 video (*.mp4)\0*.mp4\0All files (*.*)\0*.*\0\0";
     } else if (field_name == "input" || field_name == "project-relink") {
 #ifdef TRANSCRIBE_ENABLE_FFMPEG
         filter = L"Audio files (*.wav;*.mp3;*.flac;*.ogg;*.m4a)\0*.wav;*.mp3;*.flac;*.ogg;*.m4a\0All files (*.*)\0*.*\0\0";
@@ -2268,6 +2957,9 @@ void browse_for_path(AppState& state, const std::string& field_name,
     } else if (field_name == "json") {
         filter = L"Score JSON (*.json)\0*.json\0All files (*.*)\0*.*\0\0";
         extension = L"json";
+    } else if (field_name == "video") {
+        filter = L"MP4 video (*.mp4)\0*.mp4\0All files (*.*)\0*.*\0\0";
+        extension = L"mp4";
     } else if (field_name == "project-open") {
         filter = L"Transcriber projects (*.transcriber;*.json)\0*.transcriber;*.json\0All files (*.*)\0*.*\0\0";
     } else {
@@ -2282,10 +2974,25 @@ void browse_for_path(AppState& state, const std::string& field_name,
     dialog.lpstrFile = filename.data();
     dialog.nMaxFile = static_cast<DWORD>(filename.size());
     dialog.Flags = OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR |
-                   (save ? OFN_OVERWRITEPROMPT : OFN_FILEMUSTEXIST);
+                   (save && field_name != "video" ? OFN_OVERWRITEPROMPT
+                                                   : save ? 0 : OFN_FILEMUSTEXIST);
     dialog.lpstrDefExt = extension;
     const BOOL accepted = save ? GetSaveFileNameW(&dialog) : GetOpenFileNameW(&dialog);
     if (accepted) {
+        if (field_name == "video") {
+            std::error_code error;
+            const auto status = std::filesystem::symlink_status(filename.data(), error);
+            if (!error && std::filesystem::exists(status)) {
+                post_error(state,
+                    "Video output names are immutable; choose a new MP4 path.");
+                return;
+            }
+            if (error && error != std::errc::no_such_file_or_directory) {
+                throw std::filesystem::filesystem_error(
+                    "Could not inspect the requested video output.",
+                    std::filesystem::path(filename.data()), error);
+            }
+        }
         set_browser_field(state, field_name.c_str(), filename.data());
     } else if (CommDlgExtendedError() != 0) {
         post_error(state, "The file dialog could not be opened.");
@@ -2293,135 +3000,6 @@ void browse_for_path(AppState& state, const std::string& field_name,
 }
 
 double parse_number(std::string_view text, const char* description);
-
-transcribe::gui::Result build_live_result(
-    const transcribe::gui::Request& request,
-    const transcribe::live::TranscriptionDocument& live_document,
-    std::uint32_t sample_rate, std::uint64_t recording_frames,
-    const std::unordered_map<std::string, std::pair<int, int>>& fingerings) {
-    if (sample_rate == 0) {
-        throw std::invalid_argument("Live recording has an invalid sample rate.");
-    }
-    std::vector<transcribe::CanonicalNoteEvent> events;
-    std::unordered_map<std::string, transcribe::live::LiveNote> original_notes;
-    for (const auto& event : live_document.original_events()) {
-        if (event.kind == transcribe::live::LiveEventKind::NoteOn) {
-            original_notes.try_emplace(event.note.id, event.note);
-        }
-    }
-    const auto current_notes = live_document.notes();
-    events.reserve(current_notes.size());
-    for (const auto& note : current_notes) {
-        const auto onset = note.onset_frame;
-        const auto offset = std::max(
-            note.offset_frame.value_or(recording_frames), onset + 1);
-        transcribe::CanonicalNoteEvent event;
-        event.id = note.id;
-        event.midi_pitch = note.midi_pitch;
-        event.onset_seconds = static_cast<double>(onset) / sample_rate;
-        event.offset_seconds = static_cast<double>(offset) / sample_rate;
-        event.onset_sample = onset;
-        event.offset_sample = offset;
-        event.source_sample_rate = sample_rate;
-        event.audio_source_id = "live-capture";
-        event.source_model = note.source_model;
-        event.detection_method = note.detection_method;
-        event.evidence_kind = "live-backend-raw-strength";
-        event.state = note.state;
-        if (const auto original = original_notes.find(note.id);
-            original != original_notes.end()) {
-            event.evidence.push_back({
-                original->second.onset_seconds(), original->second.midi_pitch,
-                original->second.raw_strength, 0.0, std::nullopt,
-                std::nullopt, original->second.midi_pitch,
-                transcribe::EvidenceSemantics::Unspecified,
-                transcribe::EvidenceSemantics::Unspecified, std::nullopt});
-        } else {
-            event.evidence.push_back({
-                event.onset_seconds, note.midi_pitch, note.raw_strength, 0.0,
-                std::nullopt, std::nullopt, note.midi_pitch,
-                transcribe::EvidenceSemantics::Unspecified,
-                transcribe::EvidenceSemantics::Unspecified, std::nullopt});
-        }
-        events.push_back(std::move(event));
-    }
-    if (events.empty()) {
-        throw std::runtime_error("No live note events were detected in the recording.");
-    }
-
-    auto interpretation_options = request.interpretation_options;
-    if (request.instrument == transcribe::InstrumentPrior::Guitar) {
-        interpretation_options.instrument = "Guitar";
-    } else if (request.instrument == transcribe::InstrumentPrior::Piano) {
-        interpretation_options.instrument = "Piano";
-    } else if (request.instrument == transcribe::InstrumentPrior::Voice) {
-        interpretation_options.instrument = "Voice";
-    } else if (request.instrument == transcribe::InstrumentPrior::Bass) {
-        interpretation_options.instrument = "Bass";
-    }
-    const auto interpretation =
-        transcribe::interpret_note_events(events, interpretation_options);
-    if (interpretation.hypotheses.empty()) {
-        throw std::runtime_error("Musical interpretation produced no live score hypothesis.");
-    }
-
-    transcribe::gui::Result result;
-    result.metadata =
-        transcribe::metadata_for_hypothesis(interpretation.hypotheses.front());
-    result.score = transcribe::make_score_document(
-        interpretation, 0, "live-capture", result.metadata,
-        request.guitar_tab_options);
-    result.score.source_sample_rate = sample_rate;
-    result.audio_sample_rate = sample_rate;
-    result.audio_frame_count = recording_frames;
-    for (auto& note : result.score.notes) {
-        if (note.source_event_ids.size() != 1) continue;
-        const auto& source_id = note.source_event_ids.front();
-        const auto source = std::find_if(
-            result.score.source_events.begin(), result.score.source_events.end(),
-            [&](const auto& candidate) { return candidate.id == source_id; });
-        if (source != result.score.source_events.end() &&
-            source->state == transcribe::EventLifecycle::ManuallyCorrected) {
-            note.user_authored = true;
-            note.provenance = {transcribe::ScoreEditOrigin::User, "score-editor",
-                               "Live correction", {}};
-        }
-    }
-
-    result.notes = transcribe::score_notes(result.score);
-    auto tab_options = request.guitar_tab_options;
-    for (std::size_t index = 0; index < result.score.notes.size(); ++index) {
-        const auto& note = result.score.notes[index];
-        const auto& live_id = note.source_event_ids.empty()
-            ? note.id : note.source_event_ids.front();
-        if (const auto position = fingerings.find(live_id);
-            position != fingerings.end()) {
-            tab_options.position_overrides.push_back({
-                index, position->second.first, position->second.second, true});
-        }
-    }
-    result.fingering =
-        transcribe::assign_guitar_tab_fingerings(result.notes, tab_options);
-    for (const auto& position : result.fingering.positions) {
-        if (position.note_index >= result.score.notes.size()) {
-            throw std::runtime_error(
-                "Guitar tablature assignment returned an invalid live note index.");
-        }
-        auto tab = std::find_if(
-            result.score.tab_notes.begin(), result.score.tab_notes.end(),
-            [&](const auto& candidate) {
-                return candidate.notation_note_id ==
-                    result.score.notes[position.note_index].id;
-            });
-        if (tab != result.score.tab_notes.end() &&
-            position.string_number > 0 && position.fret >= 0) {
-            tab->string_number = position.string_number;
-            tab->fret = position.fret;
-            tab->manually_corrected = position.manually_corrected;
-        }
-    }
-    return result;
-}
 
 void synchronize_live_document(
     transcribe::live::TranscriptionDocument& live_document,
@@ -2494,396 +3072,79 @@ void perform_live_capture(
     std::stop_token stop_token, CompletionMessage& completion,
     const transcribe::gui::ProgressCallback& progress_callback,
     const std::shared_ptr<LiveBridgeState>& bridge) {
-    using namespace transcribe;
-    using namespace transcribe::live;
-    const auto rate = request.asio_capture_options.sample_rate;
-    const auto channels = request.asio_capture_options.channels;
-    LiveOptions live_options;
-    live_options.format = {rate, channels};
-    live_options.yin.realtime = request.realtime_options;
-    live_options.yin.realtime.input_sample_rate = rate;
-    live_options.yin.stabilization_seconds =
-        std::max(0.04, request.realtime_options.latency_ms / 1000.0);
-    live_options.max_recording_seconds = request.capture_seconds;
-    live_options.audio_source_id = "asio-live";
-    live_options.lag_policy = LagPolicy::SkipAhead;
-    live_options.events_available = [&state, bridge] {
+    LiveCaptureCallbacks callbacks;
+    callbacks.events_available = [&state, bridge] {
         post_live_events_ready(state, bridge);
     };
-
-    std::unique_ptr<ModelBackend> backend;
-    std::string backend_id = "builtin:yin";
-    if (request.live_backend != "yin") {
-        backend_id = request.live_backend == "spectral"
-            ? "builtin:spectral" : "onnx:basic-pitch-v1";
-        ModelRegistry registry(request.model_path);
-        auto created = registry.create(backend_id);
-        if (const auto* failure = std::get_if<InferenceError>(&created)) {
-            throw std::runtime_error(failure->message);
-        }
-        backend = std::move(std::get<std::unique_ptr<ModelBackend>>(created));
-        const auto& metadata = backend->metadata();
-        double model_window = 1.0;
-        if (metadata.window_samples > 0 && metadata.analysis_sample_rate > 0) {
-            model_window = static_cast<double>(metadata.window_samples) /
-                           metadata.analysis_sample_rate;
-        }
-        live_options.backend = LiveBackendKind::OverlappingWindow;
-        live_options.window.window_seconds =
-            std::clamp(model_window, 0.5, 8.0);
-        live_options.window.hop_seconds = request.live_hop_ms / 1000.0;
-        live_options.window.left_guard_seconds =
-            std::min(0.08, live_options.window.window_seconds / 8.0);
-        live_options.window.right_guard_seconds =
-            std::min(0.08, live_options.window.window_seconds / 8.0);
-        if (live_options.window.window_seconds <
-            live_options.window.hop_seconds +
-                live_options.window.left_guard_seconds +
-                live_options.window.right_guard_seconds) {
-            throw std::invalid_argument(
-                "The live hop interval is too large for this model's analysis window.");
-        }
-        live_options.window.confirmations = 2;
-        live_options.window.request.analysis.instrument = request.instrument;
-        live_options.window.request.analysis.fast_preview = request.fast_preview;
-        live_options.window.request.analysis.polyphonic = metadata.polyphonic;
-        live_options.window.request.onnx.polyphonic = metadata.polyphonic;
-        live_options.window.request.onnx.independent_probabilities =
-            metadata.polyphonic;
-        live_options.window.request.onnx.execution_provider =
-            request.model_path.empty() ? OnnxExecutionProvider::Cpu
-                                       : OnnxExecutionProvider::Cpu;
-        live_options.window.request.retain_evidence = true;
-        live_options.window.decoding.minimum_duration_seconds =
-            live_options.window.minimum_duration_seconds;
-        live_options.model_load.fast_preview = request.fast_preview;
-    }
-
-    if (stop_token.stop_requested()) {
-        if (bridge->cancel_requested.load(std::memory_order_acquire)) {
-            completion.cancelled = true;
-            throw std::runtime_error("Live capture cancelled.");
-        }
-        throw std::runtime_error("Capture was stopped before the input device opened.");
-    }
-    auto session = std::make_shared<LiveTranscriptionSession>(
-        std::move(live_options), std::move(backend));
-    {
-        std::lock_guard lock(bridge->mutex);
-        bridge->session = session;
-    }
-    const auto started = session->start();
-    if (const auto* failure = std::get_if<InferenceError>(&started)) {
-        throw std::runtime_error("Could not start live inference: " + failure->message);
-    }
-    std::stop_callback cancel_capture(stop_token, [session, bridge] {
-        if (bridge->cancel_requested.load(std::memory_order_acquire)) {
-            session->request_cancel();
-        }
-    });
-    auto last_preview = std::chrono::steady_clock::now() -
-                        std::chrono::milliseconds(100);
-    auto capture_options = request.asio_capture_options;
-    capture_options.stream_opened = [&](std::uint32_t buffer_frames, std::uint64_t driver_frames) {
-        {
-            std::lock_guard lock(bridge->mutex);
-            bridge->callback_period_ms = 1000.0 * buffer_frames / rate;
-            bridge->driver_input_latency_ms = driver_frames
-                ? 1000.0 * driver_frames / rate : -1;
-        }
-        post_live_capture_state(state, bridge,
-            transcribe::live::bridge::CaptureState::Capturing,
-            "ASIO stream opened");
+    callbacks.capture_state = [&state, bridge](
+        transcribe::live::bridge::CaptureState capture_state,
+        std::string status) {
+        post_live_capture_state(state, bridge, capture_state, std::move(status));
     };
-    const auto update = [&] {
-        if (bridge->notification_failed.load(std::memory_order_acquire)) {
-            throw std::runtime_error("The interface could not receive live events.");
-        }
-        session->pause_analysis(state.analysis_paused.load(std::memory_order_acquire));
-
+    callbacks.status = [&state](std::string status) {
+        post_worker_status(state, status);
+    };
+    callbacks.analysis_paused = [&state] {
+        return state.analysis_paused.load(std::memory_order_acquire);
+    };
+    callbacks.take_edits = [&state] {
         std::deque<std::vector<LiveEditCommand>> transactions;
-        {
-            std::lock_guard lock(state.live_command_mutex);
-            transactions.swap(state.live_commands);
-        }
-        bool edited = false;
-        {
-            std::lock_guard bridge_lock(bridge->mutex);
-            auto &document = bridge->document;
-            auto &fingerings = bridge->fingerings;
-            for (const auto &commands : transactions) {
-                auto before = document;
-                auto prior_fingerings = fingerings;
-                const auto manual_upserts_before = bridge->manual_upserts.size();
-                const auto manual_retractions_before = bridge->manual_retractions.size();
-                const bool previously_edited = edited;
-                try {
-                    for (const auto &command : commands) {
-                        if (command.kind == LiveEditKind::Fingering) {
-                            if (command.string_number == 0 && command.fret == -1) {
-                                fingerings.erase(command.note_id);
-                                edited = true;
-                                continue;
-                            }
-                            const auto note = document.note(command.note_id);
-                            if (!note || command.string_number < 1 ||
-                                static_cast<std::size_t>(command.string_number) >
-                                    transcribe::configured_tuning(request.guitar_tab_options)
-                                        .size() ||
-                                command.fret < 0 ||
-                                command.fret > request.guitar_tab_options.maximum_fret ||
-                                (request.guitar_tab_options.search.physical_fret_count &&
-                                 command.fret + request.guitar_tab_options.capo_fret >
-                                     *request.guitar_tab_options.search.physical_fret_count) ||
-                                transcribe::configured_tuning(
-                                    request.guitar_tab_options)[static_cast<std::size_t>(
-                                    command.string_number - 1)] +
-                                        request.guitar_tab_options.capo_fret + command.fret !=
-                                    note->midi_pitch) {
-                                throw std::invalid_argument(
-                                    "The selected string and fret do not match the note pitch.");
-                            }
-                            fingerings[command.note_id] = {command.string_number, command.fret};
-                        } else if (command.kind == LiveEditKind::Delete) {
-                            document.delete_manual_note(command.note_id, "Live editor deletion");
-                            fingerings.erase(command.note_id);
-                        } else {
-                            if (command.midi_pitch < 0 || command.midi_pitch > 127 ||
-                                !std::isfinite(command.onset_seconds) ||
-                                !std::isfinite(command.duration_seconds) ||
-                                command.onset_seconds < 0 || command.duration_seconds < 0.05 ||
-                                command.onset_seconds + command.duration_seconds >
-                                    request.capture_seconds) {
-                                throw std::invalid_argument(
-                                    "Live note edits must be within the recording duration.");
-                            }
-                            LiveNote note;
-                            if (command.kind == LiveEditKind::Update) {
-                                const auto current = document.note(command.note_id);
-                                if (!current) {
-                                    throw std::invalid_argument(
-                                        "The live note changed before the edit was applied.");
-                                }
-                                note = *current;
-                            }
-                            note.id = command.note_id;
-                            note.midi_pitch = command.midi_pitch;
-                            note.sample_rate = rate;
-                            note.onset_frame =
-                                transcribe::recording_sample_position(command.onset_seconds, rate);
-                            note.offset_frame = transcribe::recording_sample_position(
-                                command.onset_seconds + command.duration_seconds, rate);
-                            note.state = EventLifecycle::ManuallyCorrected;
-                            if (command.kind == LiveEditKind::Add) {
-                                note.source_model = backend_id;
-                                note.detection_method = "manual live edit";
-                                document.add_manual_note(note, "Live editor insertion",
-                                                         command.note_id);
-                            } else {
-                                document.edit_manual_note(note, "Live editor correction");
-                            }
-                        }
-                        edited = true;
-                    }
-                    std::array<std::vector<std::pair<std::uint64_t, std::uint64_t>>, 6> occupied;
-                    for (const auto &[id, position] : fingerings) {
-                        const auto note = document.note(id);
-                        if (!note || note->state == EventLifecycle::Rejected)
-                            continue;
-                        const auto [string, fret] = position;
-                        if (string < 1 ||
-                            static_cast<std::size_t>(string) >
-                                transcribe::configured_tuning(request.guitar_tab_options).size() ||
-                            fret < 0 || fret > request.guitar_tab_options.maximum_fret ||
-                            (request.guitar_tab_options.search.physical_fret_count &&
-                             fret + request.guitar_tab_options.capo_fret >
-                                 *request.guitar_tab_options.search.physical_fret_count) ||
-                            transcribe::configured_tuning(
-                                request.guitar_tab_options)[static_cast<std::size_t>(string - 1)] +
-                                    request.guitar_tab_options.capo_fret + fret !=
-                                note->midi_pitch) {
-                            throw std::invalid_argument(
-                                "Live fingering no longer preserves pitch.");
-                        }
-                        occupied[static_cast<std::size_t>(string - 1)].push_back(
-                            {note->onset_frame, note->offset_frame.value_or(
-                                                    std::numeric_limits<std::uint64_t>::max())});
-                    }
-                    for (auto &string : occupied) {
-                        std::sort(string.begin(), string.end());
-                        for (std::size_t i = 1; i < string.size(); ++i) {
-                            if (string[i].first < string[i - 1].second) {
-                                throw std::invalid_argument(
-                                    "Live edit assigns overlapping notes to the same string.");
-                            }
-                        }
-                    }
-                    for (const auto &command : commands) {
-                        if (command.kind == LiveEditKind::Fingering)
-                            continue;
-                        bridge->manual_note_ids.insert(command.note_id);
-                        if (const auto note = document.note(command.note_id)) {
-                            if (note->state == EventLifecycle::Rejected) {
-                                bridge->manual_retractions.emplace_back(note->id, note->revision);
-                            } else {
-                                bridge->manual_upserts.push_back(*note);
-                            }
-                        }
-                    }
-                } catch (const std::exception &error) {
-                    document = std::move(before);
-                    fingerings = std::move(prior_fingerings);
-                    bridge->manual_upserts.resize(manual_upserts_before);
-                    bridge->manual_retractions.resize(manual_retractions_before);
-                    edited = previously_edited;
-                    post_worker_status(state, std::string("Live edit error: ") + error.what());
-                }
-            }
-        }
-
-        const auto now = std::chrono::steady_clock::now();
-        if (edited)
-            post_live_events_ready(state, bridge);
-        if (now - last_preview >= std::chrono::milliseconds(150)) {
-            const auto tail =
-                session->recording_tail(static_cast<std::size_t>(rate) * 3);
-            if (!tail.samples.empty()) {
-                const auto preview = make_audio_preview(tail.samples, tail.sample_rate, 128, 40);
-                const double offset =
-                    std::max(0.0, static_cast<double>(session->ingested_frames()) / rate -
-                                      preview.duration_seconds);
-                auto message = std::make_unique<AudioPreviewMessage>();
-                message->job = completion.job;
-                message->offset = offset;
-                message->replace = true;
-                message->preview = preview;
-                if (PostMessageW(state.window, message_audio_preview, 0,
-                                 reinterpret_cast<LPARAM>(message.get()))) {
-                    message.release();
-                }
-            }
-            last_preview = now;
-        }
-    };
-
-    post_worker_status(state, "Connecting to ASIO input");
-    const auto capture = capture_asio_live(
-        request.capture_seconds, *session, stop_token,
-        [&](double progress) {
-            if (progress_callback) {
-                progress_callback(progress, "Capturing live audio");
-            }
-        },
-        capture_options, update);
-    const auto discard_queued_edits = [&state] {
         std::lock_guard lock(state.live_command_mutex);
-        state.live_commands.clear();
+        transactions.swap(state.live_commands);
+        return transactions;
     };
-    if (bridge->cancel_requested.load(std::memory_order_acquire)) {
-        discard_queued_edits();
-        post_live_capture_state(state, bridge,
-            transcribe::live::bridge::CaptureState::Finishing,
-            "Discarding cancelled live capture");
-        session->cancel();
-    } else {
-        post_worker_status(state, "Stabilizing live note events");
-        update();
-        post_live_capture_state(state, bridge,
-            transcribe::live::bridge::CaptureState::Finishing,
-            "Finalizing live note events");
-        session->finish();
-        if (bridge->cancel_requested.load(std::memory_order_acquire) &&
-            session->state() != LiveState::Finished) {
-            discard_queued_edits();
-            session->cancel();
+    callbacks.audio_preview = [&state, job = completion.job](
+        double offset, const transcribe::AudioPreviewData& preview, bool replace) {
+        auto message = std::make_unique<AudioPreviewMessage>();
+        message->job = job;
+        message->offset = offset;
+        message->replace = replace;
+        message->preview = preview;
+        if (PostMessageW(state.window, message_audio_preview, 0,
+                         reinterpret_cast<LPARAM>(message.get()))) {
+            message.release();
         }
-    }
-    post_live_events_ready(state, bridge);
-    {
-        std::unique_lock lock(bridge->mutex);
-        while (!bridge->final_batch_applied &&
-               !bridge->notification_failed.load(std::memory_order_acquire) &&
-               !bridge->shutdown_requested.load(std::memory_order_acquire)) {
-            bridge->drained.wait_for(lock, std::chrono::milliseconds(100));
-        }
-        if (!bridge->final_batch_applied) {
-            throw std::runtime_error(
-                bridge->notification_failed.load(std::memory_order_acquire)
-                    ? "Could not notify the interface to drain final live events."
-                    : "The interface closed before final live events were applied.");
-        }
-    }
-    if (session->state() == LiveState::AnalysisFailed) {
-        throw std::runtime_error("Live analysis failed: " + session->last_error());
-    }
-    bool cancelled = false;
-    {
-        std::lock_guard lock(bridge->mutex);
-        cancelled = bridge->cancel_requested.load(std::memory_order_acquire) &&
-                    session->state() != LiveState::Finished;
-        if (!cancelled) {
-            bridge->capture_state =
-                transcribe::live::bridge::CaptureState::Finished;
-            bridge->status = "Capture finished";
-        } else {
-            bridge->capture_state =
-                transcribe::live::bridge::CaptureState::Finished;
-            bridge->status =
-                "Capture cancelled; captured notes were not accepted";
-        }
-    }
-    if (cancelled) {
-        completion.cancelled = true;
-        post_live_capture_state(state, bridge,
-            transcribe::live::bridge::CaptureState::Finished,
-            "Capture cancelled; captured notes were not accepted");
-        throw std::runtime_error("Live capture cancelled.");
-    }
-    post_live_capture_state(state, bridge,
-        transcribe::live::bridge::CaptureState::Finished, "Capture finished");
-    if (capture.input_lost || capture.reconnects > 0 || capture.blocks_refused > 0 || capture.null_input_frames > 0 ||
-        capture.driver_overflows > 0) {
-        std::ostringstream warning;
-        warning << "Capture completed with input gaps";
-        if (capture.reconnects) warning << " and " << capture.reconnects << " reconnect(s)";
-        if (capture.blocks_refused) warning << "; " << capture.blocks_refused
-                                            << " audio blocks were refused";
-        if (capture.driver_overflows) warning << "; " << capture.driver_overflows
-                                               << " driver overflow(s)";
-        if (capture.null_input_frames) warning << "; " << capture.null_input_frames << " null-input frames";
-        post_worker_status(state, warning.str());
-    }
-
-    completion.live_capture = true;
-    completion.live_backend_id = backend_id;
-    completion.live_recording = session->recording();
-    std::unordered_map<std::string, std::pair<int, int>> fingerings;
-    {
-        std::lock_guard lock(bridge->mutex);
-        completion.live_document = bridge->document;
-        fingerings = bridge->fingerings;
-    }
-    completion.result = build_live_result(
-        request, *completion.live_document, rate, completion.live_recording.samples.size(),
-        fingerings);
-    if (request.proposal_only) return;
-    if (progress_callback) progress_callback(0.0, "Writing live score exports");
-#ifdef TRANSCRIBE_ENABLE_VEROVIO
-    write_musicxml(request.musicxml_path, completion.result.score,
-                   request.preserve_expressive_timing,
-                   &completion.result.musicxml_source);
-#else
-    write_musicxml(request.musicxml_path, completion.result.score,
-                   request.preserve_expressive_timing);
+    };
+    callbacks.capture = [](
+        double seconds, transcribe::live::LiveTranscriptionSession& session,
+        std::stop_token token,
+        const std::function<void(double)>& progress,
+        const transcribe::AsioCaptureOptions& options,
+        const std::function<void()>& update) {
+        return transcribe::capture_asio_live(
+            seconds, session, token, progress, options, update);
+    };
+#if defined(TRANSCRIBE_ENABLE_VIDEO)
+    callbacks.create_video_source = [] {
+        return transcribe::video::make_media_foundation_video_source();
+    };
+    callbacks.create_video_encoder = [] {
+        return transcribe::video::make_media_foundation_video_encoder();
+    };
 #endif
-    write_guitar_tab(request.tab_path, completion.result.score,
-                     request.guitar_tab_options);
-    if (!request.midi_path.empty()) {
-        write_midi(request.midi_path, completion.result.score);
+
+    LiveCaptureOutcome outcome;
+    try {
+        transcribe::gui::LiveCaptureController::run(
+            request, stop_token, progress_callback, callbacks, bridge, outcome);
+    } catch (...) {
+        completion.cancelled = outcome.cancelled;
+        completion.live_degraded = outcome.degraded;
+        completion.live_degradation_reason =
+            std::move(outcome.degradation_reason);
+        completion.live_video_recording =
+            std::move(outcome.video_recording);
+        throw;
     }
-    write_output_atomic(
-        request.json_path, serialize_score_document(completion.result.score) + '\n');
-    if (progress_callback) progress_callback(1.0, "Live transcription complete");
+    completion.live_capture = true;
+    completion.live_degraded = outcome.degraded;
+    completion.live_degradation_reason =
+        std::move(outcome.degradation_reason);
+    completion.live_backend_id = std::move(outcome.backend_id);
+    completion.live_recording = std::move(outcome.recording);
+    completion.live_document = std::move(outcome.document);
+    completion.live_video_recording = std::move(outcome.video_recording);
+    completion.result = std::move(outcome.result);
 }
 
 void start_transcription(AppState& state,
@@ -2951,6 +3212,37 @@ void start_transcription(AppState& state,
     }
     request.live_backend = field(fields, "live_backend");
     if (request.live_backend.empty()) request.live_backend = "yin";
+    if (field(fields, "video_enabled") == "1") {
+        transcribe::gui::LiveVideoCaptureRequest video_request;
+        video_request.require_video = field(fields, "require_video") == "1";
+        video_request.device_id = field(fields, "camera_device");
+        video_request.output_path = from_utf8(field(fields, "video_path"));
+        const auto width = field(fields, "camera_width");
+        const auto height = field(fields, "camera_height");
+        const auto fps = field(fields, "camera_fps");
+        if (!width.empty()) {
+            const auto value = parse_number(width, "camera width");
+            if (value < 0 || value > 16384 || std::floor(value) != value) {
+                throw std::invalid_argument("Camera width must be a whole number from 0 to 16384.");
+            }
+            video_request.requested_format.width =
+                static_cast<std::uint32_t>(value);
+        }
+        if (!height.empty()) {
+            const auto value = parse_number(height, "camera height");
+            if (value < 0 || value > 16384 || std::floor(value) != value) {
+                throw std::invalid_argument("Camera height must be a whole number from 0 to 16384.");
+            }
+            video_request.requested_format.height =
+                static_cast<std::uint32_t>(value);
+        }
+        if (!fps.empty()) {
+            video_request.requested_format.frames_per_second =
+                parse_number(fps, "camera frame rate");
+        }
+        video_request.requested_format.subtype = field(fields, "camera_subtype");
+        request.video_capture = std::move(video_request);
+    }
 
     const auto tempo_text = field(fields, "tempo");
     request.tempo_automatic = tempo_text.empty() || tempo_text == "auto";
@@ -3209,6 +3501,11 @@ void start_transcription(AppState& state,
                         completion->live_capture
                             ? &completion->live_recording : nullptr,
                         completion->project_warning);
+                    if (completion->live_video_recording &&
+                        completion->live_video_recording->project_video) {
+                        completion->project.videos.push_back(
+                            *completion->live_video_recording->project_video);
+                    }
                     completion->has_project = true;
                 }
             } catch (const std::exception& error) {
@@ -3780,6 +4077,26 @@ void export_edited_score(
     const auto configured = transcribe::configured_tuning(request.guitar_tab_options);
     instrument.tuning.assign(configured.begin(), configured.end());
     instrument.capo_fret = request.guitar_tab_options.capo_fret;
+    const auto& original_metadata = source_score.metadata;
+    const auto& original_instrument = source_score.instrument;
+    const bool context_unchanged =
+        metadata.tempo_bpm == original_metadata.tempo_bpm &&
+        metadata.tempo_inferred == original_metadata.tempo_inferred &&
+        metadata.time_numerator == original_metadata.time_numerator &&
+        metadata.time_denominator == original_metadata.time_denominator &&
+        metadata.meter_inferred == original_metadata.meter_inferred &&
+        metadata.key_fifths == original_metadata.key_fifths &&
+        metadata.minor_key == original_metadata.minor_key &&
+        metadata.key_inferred == original_metadata.key_inferred &&
+        instrument.name == original_instrument.name &&
+        instrument.written_transposition_semitones ==
+            original_instrument.written_transposition_semitones &&
+        instrument.tuning == original_instrument.tuning &&
+        instrument.capo_fret == original_instrument.capo_fret &&
+        instrument.physical_fret_count == original_instrument.physical_fret_count &&
+        pickup == source_score.pickup_quarters &&
+        (meter == "auto" || source_score.meter.user_constrained) &&
+        (key.empty() || key == "auto" || source_score.key.user_constrained);
     transaction.commands.emplace_back(transcribe::UpdateScoreContext{
         metadata, instrument, pickup, tempo_changed});
     auto editing_timebase = source_score;
@@ -3869,15 +4186,33 @@ void export_edited_score(
             tab.notation_note_id, std::nullopt, std::nullopt});
     }
     const bool explicit_assignments = fields.contains("tab_assignments");
+    bool assignments_unchanged = explicit_assignments;
     if (explicit_assignments) {
         const auto assignments = parse_tab_positions(field(fields, "tab_assignments"));
         for (std::size_t index = 0; index < edited_notes.size(); ++index) {
             const auto position = std::find_if(assignments.begin(), assignments.end(),
                 [index](const auto& item) { return item.note_index == index; });
+            const auto desired_string = position == assignments.end()
+                ? std::nullopt : std::optional(position->string_number);
+            const auto desired_fret = position == assignments.end()
+                ? std::nullopt : std::optional(position->fret);
+            const auto current_tab = std::find_if(
+                source_score.tab_notes.begin(), source_score.tab_notes.end(),
+                [&](const auto& item) {
+                    return item.notation_note_id == edited_notes[index].id;
+                });
+            const bool desired_manual =
+                manual_fingering_ids.contains(edited_notes[index].id);
+            if (current_tab == source_score.tab_notes.end()) {
+                assignments_unchanged &= !desired_string && !desired_manual;
+            } else {
+                assignments_unchanged &=
+                    current_tab->string_number == desired_string &&
+                    current_tab->fret == desired_fret &&
+                    current_tab->manually_corrected == desired_manual;
+            }
             transaction.commands.emplace_back(transcribe::ChangeScoreFingering{
-                edited_notes[index].id,
-                position == assignments.end() ? std::nullopt : std::optional(position->string_number),
-                position == assignments.end() ? std::nullopt : std::optional(position->fret)});
+                edited_notes[index].id, desired_string, desired_fret});
         }
         for (const auto& position : assignments) {
             if (position.note_index >= edited_notes.size()) {
@@ -3885,12 +4220,40 @@ void export_edited_score(
             }
         }
     }
-    editor.apply(transaction);
+    const bool has_score_edit = std::any_of(
+        transaction.commands.begin(), transaction.commands.end(),
+        [](const auto& command) {
+            return !std::holds_alternative<transcribe::UpdateScoreContext>(command) &&
+                !std::holds_alternative<transcribe::ChangeScoreFingering>(command);
+        });
+    // Saving only a video clock change must not create score edit revisions.
+    if (context_unchanged && assignments_unchanged && !has_score_edit) {
+        transaction.commands.clear();
+    }
+    if (!transaction.commands.empty()) editor.apply(transaction);
 
     transcribe::gui::Result result = *state.last_result;
     result.score = editor.document();
     result.metadata = result.score.metadata;
     result.notes = transcribe::score_notes(result.score);
+    request.guitar_tab_options.search.visual_observations.clear();
+    if (state.project) {
+        request.guitar_tab_options.search.visual_disagreement_cost =
+            state.project->analysis.visual_disagreement_cost;
+        for (const auto& observation :
+             state.project->visual_fingering_observations) {
+            const auto note = std::find_if(
+                result.score.notes.begin(), result.score.notes.end(),
+                [&observation](const auto& item) {
+                    return item.id == observation.note_id;
+                });
+            if (note != result.score.notes.end()) {
+                request.guitar_tab_options.search.visual_observations.push_back({
+                    static_cast<std::size_t>(std::distance(
+                        result.score.notes.begin(), note)), observation});
+            }
+        }
+    }
     request.guitar_tab_options.position_overrides.clear();
     request.guitar_tab_options.manual_corrections.clear();
     for (std::size_t index = 0; index < result.score.notes.size(); ++index) {
@@ -3988,6 +4351,10 @@ void export_edited_score(
         project.fingering_alternatives_truncated = false;
     }
     project.score = result.score;
+    std::erase_if(project.visual_fingering_observations,
+        [&edited_ids](const auto& observation) {
+            return !edited_ids.contains(observation.note_id);
+        });
     for (auto& annotation : project.annotations) {
         if (!annotation.note_id.empty() && !edited_ids.contains(annotation.note_id))
             annotation.note_id.clear();
@@ -4159,6 +4526,22 @@ void export_edited_score(
                             report_export_progress(70, L"Saving project");
                             transcribe::save_project_file_atomic(project_destination, project);
                         }
+                        if (mode == ScoreWriteMode::SaveProject &&
+                            state.live_video_recording &&
+                            state.live_video_recording->project_video &&
+                            !state.live_video_recording->output_path.empty()) {
+                            report_export_progress(85, L"Copying video into project");
+                            const auto video_id =
+                                state.live_video_recording->project_video->id;
+                            std::erase_if(project.videos,
+                                [&video_id](const auto& video) {
+                                    return video.id == video_id;
+                                });
+                            project = transcribe::save_project_with_video_copy(
+                                project_destination, std::move(project),
+                                *state.live_video_recording->project_video,
+                                state.live_video_recording->output_path);
+                        }
                     } else {
                         current_format = "musicxml";
                         current_output = request.musicxml_path;
@@ -4240,10 +4623,13 @@ void accept_proposal(AppState& state) {
     auto result = *state.proposal_result;
     auto live_document = std::move(state.proposal_live_document);
     auto live_recording = std::move(state.proposal_live_recording);
+    auto live_video_recording =
+        std::move(state.proposal_live_video_recording);
     auto live_backend_id = std::move(state.proposal_live_backend_id);
     const bool live_capture = live_document.has_value();
     state.proposal_live_document.reset();
     state.proposal_live_recording = {};
+    state.proposal_live_video_recording.reset();
     state.proposal_live_backend_id.clear();
     state.busy = true;
     post_json(state, L"{\"type\":\"progress\",\"progress\":0,\"status\":\"Applying accepted proposal\"}");
@@ -4252,6 +4638,7 @@ void accept_proposal(AppState& state) {
             [&state, request = std::move(request), result = std::move(result),
              live_document = std::move(live_document),
              live_recording = std::move(live_recording),
+             live_video_recording = std::move(live_video_recording),
              live_backend_id = std::move(live_backend_id), live_capture](
                 std::stop_token) mutable {
                 auto message = std::make_unique<CompletionMessage>();
@@ -4295,6 +4682,11 @@ void accept_proposal(AppState& state) {
                         request, result,
                         live_capture ? &live_recording : nullptr,
                         message->project_warning);
+                    if (live_video_recording &&
+                        live_video_recording->project_video) {
+                        message->project.videos.push_back(
+                            *live_video_recording->project_video);
+                    }
                     message->has_project = true;
                     report_progress(100, L"Proposal accepted and exported");
                     message->result = std::move(result);
@@ -4304,6 +4696,8 @@ void accept_proposal(AppState& state) {
                 }
                 message->live_document = std::move(live_document);
                 message->live_recording = std::move(live_recording);
+                message->live_video_recording =
+                    std::move(live_video_recording);
                 message->live_backend_id = std::move(live_backend_id);
                 if (PostMessageW(state.window, message_complete, 0,
                                  reinterpret_cast<LPARAM>(message.get()))) {
@@ -4485,7 +4879,7 @@ void apply_live_refinement(
                                 {*tab.string_number, *tab.fret};
                         }
                     }
-                    completion->result = build_live_result(
+                    completion->result = transcribe::gui::build_live_result(
                         request, document, request.asio_capture_options.sample_rate,
                         state.live_recording.samples.size(), fingerings);
                     completion->result.score.revision = base_revision + 1;
@@ -4679,6 +5073,291 @@ void poll_native_playback(AppState& state) {
         std::to_wstring(std::wcstod(position.data(), nullptr) / 1000.0) + L"}");
 }
 
+std::uint64_t parse_calibration_integer(std::string_view text,
+                                        const char* description) {
+    std::uint64_t value{};
+    const auto parsed = std::from_chars(text.data(), text.data() + text.size(), value);
+    if (text.empty() || parsed.ec != std::errc{} ||
+        parsed.ptr != text.data() + text.size()) {
+        throw std::invalid_argument(std::string("Invalid ") + description + ".");
+    }
+    return value;
+}
+
+const transcribe::ProjectVideo& calibration_video(
+    const transcribe::ProjectDocument& project, std::string_view video_id) {
+    const auto video = std::find_if(
+        project.videos.begin(), project.videos.end(),
+        [video_id](const auto& item) { return item.id == video_id; });
+    if (video == project.videos.end()) {
+        throw std::invalid_argument("The selected project video does not exist.");
+    }
+    return *video;
+}
+
+const transcribe::ProjectVideoSegment& calibration_segment(
+    const transcribe::ProjectVideo& video, std::uint64_t epoch) {
+    const auto segment = std::find_if(
+        video.segments.begin(), video.segments.end(),
+        [epoch](const auto& item) { return item.epoch == epoch; });
+    if (segment == video.segments.end()) {
+        throw std::invalid_argument("The selected video segment does not exist.");
+    }
+    return *segment;
+}
+
+std::filesystem::path calibration_project_path(const AppState& state) {
+    return state.project_path.empty() && state.autosaver
+        ? state.autosaver->path() : state.project_path;
+}
+
+std::filesystem::path calibration_audio_path(const AppState& state) {
+    if (!state.project) {
+        throw std::runtime_error("Open a project before calibrating video.");
+    }
+    const auto path = transcribe::resolve_project_audio_path(
+        *state.project, calibration_project_path(state));
+    if (path.empty()) {
+        throw std::runtime_error(
+            "The project has no linked recording. Locate its original audio before calibration.");
+    }
+    return path;
+}
+
+bool same_clock_mapping(const transcribe::media::ClockMapping& left,
+                        const transcribe::media::ClockMapping& right) {
+    return left.stream_id == right.stream_id && left.epoch == right.epoch &&
+        left.provenance == right.provenance &&
+        left.stream_origin == right.stream_origin &&
+        left.valid_stream_start == right.valid_stream_start &&
+        left.valid_stream_end == right.valid_stream_end &&
+        left.audio_time_at_stream_origin_seconds ==
+            right.audio_time_at_stream_origin_seconds &&
+        left.valid_audio_start_seconds == right.valid_audio_start_seconds &&
+        left.valid_audio_end_seconds == right.valid_audio_end_seconds &&
+        left.drift_ppm == right.drift_ppm &&
+        left.residual_error_seconds == right.residual_error_seconds;
+}
+
+void start_calibration_detection(AppState& state, const std::string& video_id) {
+    if (state.busy) {
+        throw std::runtime_error("Wait for the current operation before detecting calibration taps.");
+    }
+    if (!state.project) {
+        throw std::runtime_error("Open a project before calibrating video.");
+    }
+    const auto& video = calibration_video(*state.project, video_id);
+    const auto video_status = transcribe::inspect_project_video(
+        video, calibration_project_path(state));
+    if (video_status.availability != transcribe::ProjectVideoAvailability::Available) {
+        throw std::runtime_error(video_status.message);
+    }
+    const auto audio_path = calibration_audio_path(state);
+    CalibrationCandidateSet context;
+    context.project_id = state.project->id;
+    context.video_id = video_id;
+    context.project_path = state.project_path;
+    context.audio_path = audio_path;
+    const auto expected_rate = state.project->audio.sample_rate;
+    const auto expected_frames = state.project->audio.frame_count;
+    state.calibration_candidates.reset();
+    state.pending_video_calibration.reset();
+    state.busy = true;
+    state.active_asio = false;
+    post_json(state, L"{\"type\":\"calibration-detection-started\",\"video_id\":\"" +
+        json_escape(from_utf8(video_id)) + L"\"}");
+    try {
+        state.worker = std::jthread(
+            [&state, context = std::move(context), expected_rate, expected_frames]
+            (std::stop_token stop_token) mutable {
+                auto result = std::make_unique<CalibrationDetectionMessage>();
+                result->candidates = std::move(context);
+                try {
+                    const auto audio = transcribe::read_audio(
+                        result->candidates.audio_path, stop_token);
+                    if ((expected_rate != 0 && audio.sample_rate != expected_rate) ||
+                        (expected_frames != 0 && audio.samples.size() != expected_frames)) {
+                        throw std::runtime_error(
+                            "The linked audio no longer matches the project's sample rate or duration.");
+                    }
+                    result->candidates.audio_sample_rate = audio.sample_rate;
+                    result->candidates.audio_frame_count =
+                        static_cast<std::uint64_t>(audio.samples.size());
+                    result->candidates.onsets =
+                        transcribe::media::detect_calibration_audio_onsets(audio);
+                    if (stop_token.stop_requested()) {
+                        throw std::runtime_error("Calibration detection was canceled.");
+                    }
+                } catch (const std::exception& error) {
+                    result->error = error.what();
+                }
+                if (PostMessageW(state.window, message_calibration_detection, 0,
+                                 reinterpret_cast<LPARAM>(result.get()))) {
+                    result.release();
+                }
+            });
+    } catch (...) {
+        state.busy = false;
+        throw;
+    }
+}
+
+void preview_video_calibration(
+    AppState& state, const std::unordered_map<std::string, std::string>& fields) {
+    if (state.busy || !state.project || !state.calibration_candidates) {
+        throw std::runtime_error("Detect audio calibration taps before fitting video events.");
+    }
+    const auto video_id = field(fields, "video_id");
+    const auto epoch = parse_calibration_integer(field(fields, "epoch"), "video segment");
+    const auto& candidates = *state.calibration_candidates;
+    if (video_id != candidates.video_id ||
+        state.project->id != candidates.project_id ||
+        state.project_path != candidates.project_path ||
+        calibration_audio_path(state) != candidates.audio_path) {
+        throw std::runtime_error("The project or audio changed; detect calibration taps again.");
+    }
+    const auto& video = calibration_video(*state.project, video_id);
+    const auto& segment = calibration_segment(video, epoch);
+    const auto raw_pairs = field(fields, "pairs");
+    std::string_view pairs(raw_pairs);
+    std::vector<transcribe::media::CalibrationEvent> events;
+    double audio_uncertainty = 0.0;
+    while (!pairs.empty()) {
+        const auto separator = pairs.find(';');
+        const auto pair = pairs.substr(0, separator);
+        const auto comma = pair.find(',');
+        if (comma == std::string_view::npos ||
+            pair.find(',', comma + 1) != std::string_view::npos) {
+            throw std::invalid_argument("The calibration event pairs are malformed.");
+        }
+        const auto audio_frame = parse_calibration_integer(
+            pair.substr(0, comma), "calibration audio frame");
+        const auto video_frame = parse_calibration_integer(
+            pair.substr(comma + 1), "calibration video frame");
+        const auto onset = std::find_if(
+            candidates.onsets.begin(), candidates.onsets.end(),
+            [audio_frame](const auto& item) { return item.audio_frame == audio_frame; });
+        if (onset == candidates.onsets.end()) {
+            throw std::invalid_argument("A calibration audio event is not a detected candidate.");
+        }
+        if (video_frame < segment.first_frame ||
+            video_frame - segment.first_frame >= segment.frame_count ||
+            std::any_of(video.gaps.begin(), video.gaps.end(), [&](const auto& gap) {
+                return gap.epoch == epoch && gap.frame_index == video_frame;
+            })) {
+            throw std::invalid_argument("A marked video frame is outside the segment or in a gap.");
+        }
+        const long double elapsed_ns =
+            static_cast<long double>(video_frame - segment.first_frame) *
+            1'000'000'000.0L / video.nominal_fps;
+        const long double segment_ns =
+            static_cast<long double>(segment.last_presentation_time.count()) -
+            segment.first_presentation_time.count();
+        if (!std::isfinite(elapsed_ns) || elapsed_ns < 0 ||
+            elapsed_ns > segment_ns ||
+            elapsed_ns > std::numeric_limits<std::int64_t>::max()) {
+            throw std::invalid_argument("A marked video frame has invalid presentation timing.");
+        }
+        const auto presentation = segment.first_presentation_time +
+            transcribe::media::MonotonicTime{
+                static_cast<std::int64_t>(std::llround(elapsed_ns))};
+        events.push_back({audio_frame, video_frame, presentation, 0.0});
+        audio_uncertainty = std::max(audio_uncertainty, onset->uncertainty_seconds);
+        if (events.size() > 256) {
+            throw std::length_error("Calibration exceeds the event limit.");
+        }
+        if (separator == std::string_view::npos) break;
+        pairs.remove_prefix(separator + 1);
+        if (pairs.empty()) {
+            throw std::invalid_argument("The calibration event pairs are malformed.");
+        }
+    }
+    state.pending_video_calibration.reset();
+    const auto result = transcribe::media::estimate_calibration_mapping(
+        segment.clock_mapping, segment.first_presentation_time,
+        segment.last_presentation_time, events, candidates.audio_sample_rate,
+        candidates.audio_frame_count, audio_uncertainty);
+    if (const auto* error = std::get_if<transcribe::media::ClockEstimateError>(&result)) {
+        throw std::invalid_argument(error->message);
+    }
+    auto estimate = std::get<transcribe::media::CalibrationEstimate>(result);
+    std::wostringstream json;
+    json << std::setprecision(17)
+         << L"{\"type\":\"video-calibration-preview\",\"video_id\":\""
+         << json_escape(from_utf8(video_id)) << L"\",\"epoch\":\"" << epoch
+         << L"\",\"offset_seconds\":"
+         << estimate.mapping.audio_time_at_stream_origin_seconds
+         << L",\"drift_ppm\":" << estimate.mapping.drift_ppm
+         << L",\"drift_estimated\":" << (estimate.drift_estimated ? L"true" : L"false")
+         << L",\"rms_residual_seconds\":" << *estimate.mapping.residual_error_seconds
+         << L",\"audio_uncertainty_seconds\":" << estimate.audio_onset_uncertainty_seconds
+         << L",\"events\":[";
+    for (std::size_t index = 0; index < estimate.events.size(); ++index) {
+        if (index) json << L',';
+        const auto& event = estimate.events[index];
+        json << L"{\"audio_frame\":\"" << event.audio_frame
+             << L"\",\"video_frame\":\"" << event.video_frame
+             << L"\",\"audio_seconds\":"
+             << static_cast<double>(event.audio_frame) / candidates.audio_sample_rate
+             << L",\"residual_seconds\":" << event.residual_seconds << L'}';
+    }
+    json << L"]}";
+    state.pending_video_calibration = PendingVideoCalibration{
+        state.project->id, video_id, state.project_path, candidates.audio_path,
+        epoch, candidates.audio_sample_rate, segment.clock_mapping,
+        std::move(estimate)};
+    post_json(state, json.str());
+}
+
+void post_video_calibration_update(AppState& state, std::wstring_view description) {
+    post_json(state, L"{\"type\":\"video-calibration-updated\",\"message\":\"" +
+        json_escape(description) + L"\",\"project\":" +
+        project_summary_json(*state.project, state.project_path) + L"}");
+}
+
+void post_fretboard_calibration_update(
+    AppState& state, std::wstring_view description) {
+    post_json(state, L"{\"type\":\"fretboard-calibration-updated\",\"message\":\"" +
+        json_escape(description) + L"\",\"project\":" +
+        project_summary_json(*state.project, state.project_path) + L"}");
+}
+
+void post_visual_fingering_update(
+    AppState& state, std::wstring_view description) {
+    const auto request = request_for_project(
+        *state.project, state.project_path);
+    auto result = result_for_project(*state.project, request);
+    state.last_request = request;
+    state.last_result = result;
+    post_json(state, L"{\"type\":\"visual-fingering-updated\",\"message\":\"" +
+        json_escape(description) + L"\",\"project\":" +
+        project_summary_json(*state.project, state.project_path) +
+        L",\"fingering\":" + fingering_json(result.fingering) + L"}");
+}
+
+void accept_video_calibration(AppState& state) {
+    if (state.busy || !state.project || !state.pending_video_calibration) {
+        throw std::runtime_error("There is no calibration preview to accept.");
+    }
+    const auto pending = *state.pending_video_calibration;
+    if (state.project->id != pending.project_id ||
+        state.project_path != pending.project_path ||
+        calibration_audio_path(state) != pending.audio_path) {
+        throw std::runtime_error("The project or audio changed; preview calibration again.");
+    }
+    const auto& segment = calibration_segment(
+        calibration_video(*state.project, pending.video_id), pending.epoch);
+    if (!same_clock_mapping(segment.clock_mapping, pending.previous_mapping)) {
+        throw std::runtime_error("The video clock changed; preview calibration again.");
+    }
+    transcribe::apply_project_video_calibration(
+        *state.project, pending.video_id, pending.epoch, pending.estimate,
+        pending.audio_sample_rate);
+    state.pending_video_calibration.reset();
+    post_video_calibration_update(
+        state, L"Calibration accepted. Save the project to keep it.");
+}
+
 void handle_web_message(AppState& state, const std::string& message) {
     constexpr std::size_t maximum_message_bytes = 16 * 1024 * 1024;
     if (message.empty() || message.size() > maximum_message_bytes) {
@@ -4697,7 +5376,7 @@ void handle_web_message(AppState& state, const std::string& message) {
         action == "cancel") {
         const auto version = field(fields, "version");
         if (version != std::to_string(
-                transcribe::live::bridge::protocol_version)) {
+                transcribe::live::bridge::control_protocol_version)) {
             throw std::invalid_argument(
                 "The capture operation uses an unsupported protocol version.");
         }
@@ -4724,6 +5403,11 @@ void handle_web_message(AppState& state, const std::string& message) {
 #else
         constexpr bool verovio_enabled = false;
 #endif
+#ifdef TRANSCRIBE_ENABLE_VIDEO
+        constexpr bool video_enabled = true;
+#else
+        constexpr bool video_enabled = false;
+#endif
         post_json(state, L"{\"type\":\"ready\",\"asio\":" +
                              std::wstring(asio_enabled ? L"true" : L"false") +
                              L",\"onnx\":" +
@@ -4731,7 +5415,9 @@ void handle_web_message(AppState& state, const std::string& message) {
                              L",\"ffmpeg\":" +
                              std::wstring(ffmpeg_enabled ? L"true" : L"false") +
                              L",\"verovio\":" +
-                             std::wstring(verovio_enabled ? L"true" : L"false") + L"}");
+                             std::wstring(verovio_enabled ? L"true" : L"false") +
+                             L",\"video\":" +
+                             std::wstring(video_enabled ? L"true" : L"false") + L"}");
         post_live_status_json(state, 0,
             transcribe::live::bridge::CaptureState::Idle, "Ready");
         const auto recovery_path = project_autosave_path();
@@ -4744,6 +5430,82 @@ void handle_web_message(AppState& state, const std::string& message) {
 #ifdef TRANSCRIBE_ENABLE_ASIO
         post_json(state, asio_devices_json());
 #endif
+    } else if (action == "list-cameras") {
+        auto source = make_video_source();
+        post_json(state, camera_devices_json(source->enumerate_devices()));
+    } else if (action == "start-preview") {
+        if (state.busy) {
+            throw std::runtime_error(
+                "Camera preview cannot start while a take or analysis is running.");
+        }
+        stop_camera_preview(state, false);
+        try {
+            auto source = make_video_source();
+            const auto devices = source->enumerate_devices();
+            const auto device_id = field(fields, "camera_device");
+            const auto selected = std::find_if(devices.begin(), devices.end(),
+                [&](const auto& device) { return device.id == device_id; });
+            if (selected == devices.end()) {
+                throw std::runtime_error("The selected camera is no longer available.");
+            }
+            transcribe::video::VideoFormat requested;
+            const auto width = field(fields, "camera_width");
+            const auto height = field(fields, "camera_height");
+            const auto fps = field(fields, "camera_fps");
+            if (!width.empty()) {
+                const auto value = parse_number(width, "camera width");
+                if (value < 1 || value > 16384 || std::floor(value) != value)
+                    throw std::invalid_argument("Camera width must be from 1 to 16384.");
+                requested.width = static_cast<std::uint32_t>(value);
+            }
+            if (!height.empty()) {
+                const auto value = parse_number(height, "camera height");
+                if (value < 1 || value > 16384 || std::floor(value) != value)
+                    throw std::invalid_argument("Camera height must be from 1 to 16384.");
+                requested.height = static_cast<std::uint32_t>(value);
+            }
+            if (!fps.empty()) {
+                requested.frames_per_second = parse_number(fps, "camera frame rate");
+                if (requested.frames_per_second <= 0 ||
+                    requested.frames_per_second > 1000)
+                    throw std::invalid_argument("Camera frame rate must be greater than 0 and no more than 1000.");
+            }
+            requested.subtype = field(fields, "camera_subtype");
+            state.preview_format = source->open(selected->id, requested);
+            source->start([](transcribe::video::CapturedVideoFrame) {});
+            state.preview_source = std::move(source);
+            Microsoft::WRL::ComPtr<ICoreWebView2Environment12> shared_environment;
+            Microsoft::WRL::ComPtr<ICoreWebView2_17> shared_webview;
+            state.preview_shared_buffer_available =
+                SUCCEEDED(state.environment->QueryInterface(
+                    IID_ICoreWebView2Environment12,
+                    reinterpret_cast<void**>(shared_environment.GetAddressOf()))) &&
+                SUCCEEDED(state.webview->QueryInterface(
+                    IID_ICoreWebView2_17,
+                    reinterpret_cast<void**>(shared_webview.GetAddressOf())));
+            state.preview_fallback_notified = false;
+            state.last_jpeg_preview = {};
+            if (SetTimer(state.window, camera_preview_timer,
+                         state.preview_shared_buffer_available ? 100 : 500,
+                         nullptr) == 0) {
+                stop_camera_preview(state, false);
+                throw std::runtime_error("Could not start the camera preview timer.");
+            }
+            const auto transport = state.preview_shared_buffer_available
+                ? L"Shared-buffer preview" : L"Reduced JPEG preview · 2 fps";
+            const auto status = state.preview_shared_buffer_available
+                ? L"Camera preview active using WebView2 shared buffers."
+                : L"Reduced preview: JPEG updates are limited to 2 fps because shared buffers are unavailable.";
+            post_json(state, L"{\"type\":\"camera-preview-status\",\"running\":true,"
+                L"\"transport\":\"" + std::wstring(transport) +
+                L"\",\"status\":\"" + std::wstring(status) + L"\"}");
+        } catch (const std::exception& error) {
+            stop_camera_preview(state, false);
+            post_json(state, L"{\"type\":\"camera-preview-error\",\"message\":\"" +
+                json_escape(from_utf8_lossy(error.what())) + L"\"}");
+        }
+    } else if (action == "stop-preview") {
+        stop_camera_preview(state);
     } else if (action == "browse") {
         const std::string field_name = field(fields, "field");
         browse_for_path(state, field_name, from_utf8(field(fields, "current")));
@@ -4758,6 +5520,7 @@ void handle_web_message(AppState& state, const std::string& message) {
             throw std::invalid_argument("Capture requests must select ASIO input.");
         }
         try {
+            stop_camera_preview(state);
             stop_native_playback(state);
             start_transcription(state, fields);
         } catch (const std::exception& error) {
@@ -4804,6 +5567,191 @@ void handle_web_message(AppState& state, const std::string& message) {
         stop_native_playback(state);
         start_project_open(
             state, std::filesystem::path(from_utf8(field(fields, "path"))));
+    } else if (action == "relink-project-video") {
+        if (state.busy) {
+            throw std::runtime_error(
+                "Wait for the current operation to finish before relinking video.");
+        }
+        if (!state.project || state.project_path.empty()) {
+            throw std::runtime_error(
+                "Open a saved project before relinking its video.");
+        }
+        const auto video_id = field(fields, "video_id");
+        const auto video_path =
+            std::filesystem::path(from_utf8(field(fields, "path")));
+        if (video_id.empty() || video_path.empty()) {
+            throw std::invalid_argument(
+                "Choose the missing video asset and its replacement file.");
+        }
+        auto updated_project = *state.project;
+        transcribe::relink_project_video(
+            updated_project, video_id, state.project_path, video_path);
+        transcribe::save_project_file_atomic(state.project_path, updated_project);
+        state.project = std::move(updated_project);
+        post_json(state, L"{\"type\":\"project-relinked\","
+            L"\"video_relinked\":true,\"project\":" +
+            project_summary_json(*state.project, state.project_path) + L"}");
+    } else if (action == "detect-video-calibration") {
+        start_calibration_detection(state, field(fields, "video_id"));
+    } else if (action == "preview-video-calibration") {
+        preview_video_calibration(state, fields);
+    } else if (action == "accept-video-calibration") {
+        accept_video_calibration(state);
+    } else if (action == "discard-video-calibration") {
+        state.pending_video_calibration.reset();
+        post_json(state, L"{\"type\":\"video-calibration-discarded\"}");
+    } else if (action == "nudge-video-clock" ||
+               action == "undo-video-clock-nudge") {
+        if (state.busy || !state.project) {
+            throw std::runtime_error(
+                "Open a project and wait for the current operation before adjusting its video clock.");
+        }
+        const auto video_id = field(fields, "video_id");
+        const auto epoch = parse_calibration_integer(field(fields, "epoch"), "video segment");
+        if (action == "nudge-video-clock") {
+            const auto milliseconds = parse_number(
+                field(fields, "milliseconds"), "clock adjustment");
+            transcribe::nudge_project_video_clock(
+                *state.project, video_id, epoch, milliseconds / 1000.0);
+        } else {
+            transcribe::undo_project_video_clock_nudge(*state.project, video_id, epoch);
+        }
+        state.pending_video_calibration.reset();
+        post_video_calibration_update(
+            state, action == "nudge-video-clock"
+                ? L"Video clock adjusted. Save the project to keep it."
+                : L"Video clock adjustment undone. Save the project to keep it.");
+    } else if (action == "save-fretboard-calibration" ||
+               action == "clear-fretboard-calibration") {
+        if (state.busy || !state.project) {
+            throw std::runtime_error(
+                "Open a project and wait for the current operation before calibrating its fretboard.");
+        }
+        const auto video_id = field(fields, "video_id");
+        auto updated_project = *state.project;
+        if (action == "clear-fretboard-calibration") {
+            transcribe::clear_project_video_fretboard_calibration(
+                updated_project, video_id);
+        } else {
+            const auto reference_fret = parse_calibration_integer(
+                field(fields, "reference_fret"), "reference fret");
+            const auto string_count = parse_calibration_integer(
+                field(fields, "string_count"), "string count");
+            if (reference_fret > std::numeric_limits<std::uint32_t>::max() ||
+                string_count > std::numeric_limits<std::uint32_t>::max()) {
+                throw std::invalid_argument("Fretboard calibration settings are out of range.");
+            }
+            transcribe::ProjectFretboardCalibration calibration;
+            calibration.reference_epoch = parse_calibration_integer(
+                field(fields, "reference_epoch"), "reference video segment");
+            calibration.reference_frame = parse_calibration_integer(
+                field(fields, "reference_frame"), "reference video frame");
+            calibration.reference_fret = static_cast<std::uint32_t>(reference_fret);
+            calibration.string_count = static_cast<std::uint32_t>(string_count);
+            const auto read_point = [&fields](std::string_view x_name,
+                                              std::string_view y_name) {
+                return transcribe::ProjectFretboardPoint{
+                    parse_number(field(fields, std::string(x_name)), "fretboard x"),
+                    parse_number(field(fields, std::string(y_name)), "fretboard y")};
+            };
+            calibration.nut_bass_edge =
+                read_point("nut_bass_x", "nut_bass_y");
+            calibration.nut_treble_edge =
+                read_point("nut_treble_x", "nut_treble_y");
+            calibration.reference_treble_edge =
+                read_point("reference_treble_x", "reference_treble_y");
+            calibration.reference_bass_edge =
+                read_point("reference_bass_x", "reference_bass_y");
+            transcribe::set_project_video_fretboard_calibration(
+                updated_project, video_id, std::move(calibration));
+        }
+        state.project = std::move(updated_project);
+        state.pending_video_calibration.reset();
+        post_fretboard_calibration_update(
+            state, action == "clear-fretboard-calibration"
+                ? L"Fretboard calibration cleared. Save the project to keep it."
+                : L"Fretboard calibration updated. Save the project to keep it.");
+    } else if (action == "save-visual-fingering-observation") {
+        if (state.busy || !state.project) {
+            throw std::runtime_error(
+                "Open a project and wait for the current operation before saving visual evidence.");
+        }
+        transcribe::VisualFingeringObservation observation;
+        observation.id = field(fields, "id");
+        observation.note_id = field(fields, "note_id");
+        observation.video_id = field(fields, "video_id");
+        observation.epoch = parse_calibration_integer(
+            field(fields, "epoch"), "observation segment");
+        observation.first_frame = parse_calibration_integer(
+            field(fields, "first_frame"), "observation first frame");
+        observation.last_frame = parse_calibration_integer(
+            field(fields, "last_frame"), "observation last frame");
+        observation.source = "Manual";
+        const auto observation_state = field(fields, "state");
+        if (observation_state == "visible") {
+            observation.state =
+                transcribe::VisualFingeringObservationState::Visible;
+            const auto string_text = field(fields, "string");
+            const auto fret_text = field(fields, "fret");
+            if (string_text.empty() != fret_text.empty()) {
+                throw std::invalid_argument(
+                    "A visible observation needs both a string and a fret.");
+            }
+            if (!string_text.empty()) {
+                const auto string_number = parse_calibration_integer(
+                    string_text, "visual string");
+                const auto fret = parse_calibration_integer(
+                    fret_text, "visual fret");
+                if (string_number > static_cast<std::uint64_t>(
+                        std::numeric_limits<int>::max()) ||
+                    fret > static_cast<std::uint64_t>(
+                        std::numeric_limits<int>::max())) {
+                    throw std::invalid_argument(
+                        "Visual string and fret values are out of range.");
+                }
+                observation.candidates.push_back({
+                    static_cast<int>(string_number), static_cast<int>(fret),
+                    std::nullopt});
+            }
+        } else if (observation_state == "occluded") {
+            observation.state =
+                transcribe::VisualFingeringObservationState::Occluded;
+        } else if (observation_state == "unknown") {
+            observation.state =
+                transcribe::VisualFingeringObservationState::Unknown;
+        } else {
+            throw std::invalid_argument(
+                "Visual observation state must be visible, occluded or unknown.");
+        }
+        auto updated_project = *state.project;
+        transcribe::set_project_visual_fingering_observation(
+            updated_project, std::move(observation));
+        state.project = std::move(updated_project);
+        post_visual_fingering_update(
+            state, L"Visual fingering observation saved as review evidence; it did not change the score.");
+    } else if (action == "remove-visual-fingering-observation") {
+        if (state.busy || !state.project) {
+            throw std::runtime_error(
+                "Open a project and wait for the current operation before removing visual evidence.");
+        }
+        auto updated_project = *state.project;
+        transcribe::remove_project_visual_fingering_observation(
+            updated_project, field(fields, "id"));
+        state.project = std::move(updated_project);
+        post_visual_fingering_update(
+            state, L"Visual fingering observation removed. Save the project to keep this change.");
+    } else if (action == "set-visual-disagreement-cost") {
+        if (state.busy || !state.project) {
+            throw std::runtime_error(
+                "Open a project and wait for the current operation before changing visual ranking.");
+        }
+        auto updated_project = *state.project;
+        updated_project.analysis.visual_disagreement_cost =
+            parse_number(field(fields, "cost"), "visual disagreement cost");
+        transcribe::validate_project_document(updated_project);
+        state.project = std::move(updated_project);
+        post_visual_fingering_update(
+            state, L"Visual ranking updated; save the project to keep it.");
     } else if (action == "save-project") {
         export_edited_score(state, fields, ScoreWriteMode::SaveProject);
     } else if (action == "save-score-copy") {
@@ -5144,6 +6092,36 @@ HRESULT ControllerCompleted::Invoke(HRESULT error_code,
         return result;
     }
 
+    ComPtr<ICoreWebView2_2> webview2;
+    result = state_.webview->QueryInterface(
+        IID_ICoreWebView2_2,
+        reinterpret_cast<void**>(webview2.GetAddressOf()));
+    if (FAILED(result)) {
+        MessageBoxW(state_.window, L"The installed WebView2 Runtime cannot serve project video.",
+                    L"Transcriber", MB_OK | MB_ICONERROR);
+        PostQuitMessage(1);
+        return result;
+    }
+    result = webview2->AddWebResourceRequestedFilter(
+        L"https://projectvideo.transcribe/project-video/*",
+        COREWEBVIEW2_WEB_RESOURCE_CONTEXT_ALL);
+    if (FAILED(result)) {
+        MessageBoxW(state_.window, L"Could not scope project video requests.",
+                    L"Transcriber", MB_OK | MB_ICONERROR);
+        PostQuitMessage(1);
+        return result;
+    }
+    auto* video_resource_handler = new ProjectVideoResourceRequested(state_);
+    result = state_.webview->add_WebResourceRequested(
+        video_resource_handler, &state_.video_resource_token);
+    video_resource_handler->Release();
+    if (FAILED(result)) {
+        MessageBoxW(state_.window, L"Could not initialize project video delivery.",
+                    L"Transcriber", MB_OK | MB_ICONERROR);
+        PostQuitMessage(1);
+        return result;
+    }
+
     auto* message_handler = new WebMessageReceived(state_);
     result = state_.webview->add_WebMessageReceived(
         message_handler, &state_.message_token);
@@ -5202,6 +6180,167 @@ HRESULT NavigationStarting::Invoke(ICoreWebView2*,
         }
     }
     return S_OK;
+}
+
+HRESULT ProjectVideoResourceRequested::Invoke(
+    ICoreWebView2* sender,
+    ICoreWebView2WebResourceRequestedEventArgs* args) {
+    if (sender == nullptr || args == nullptr) return E_POINTER;
+    ComPtr<ICoreWebView2WebResourceRequest> request;
+    HRESULT result = args->get_Request(&request);
+    if (FAILED(result)) return result;
+
+    LPWSTR uri = nullptr;
+    result = request->get_Uri(&uri);
+    if (FAILED(result)) return result;
+    const std::wstring_view full_uri = uri ? std::wstring_view(uri) : L"";
+    std::wstring_view request_path;
+    if (full_uri.starts_with(project_video_resource_prefix)) {
+        request_path = full_uri.substr(
+            std::wstring_view(project_video_origin).size());
+    }
+    const auto asset_index = transcribe::gui::project_video_asset_index(
+        request_path, state_.project ? state_.project->videos.size() : 0);
+    CoTaskMemFree(uri);
+    if (!asset_index) {
+        ComPtr<ICoreWebView2WebResourceResponse> response;
+        const auto response_headers =
+            std::wstring(project_video_cors_headers) + L"Content-Length: 0\r\n";
+        result = state_.environment->CreateWebResourceResponse(
+            nullptr, 404, L"Not Found", response_headers.c_str(),
+            &response);
+        if (FAILED(result)) return result;
+        return args->put_Response(response.Get());
+    }
+
+    LPWSTR method = nullptr;
+    result = request->get_Method(&method);
+    if (FAILED(result)) return result;
+    const std::wstring_view method_view = method ? std::wstring_view(method) : L"";
+    const bool is_get = method_view == L"GET";
+    const bool is_head = method_view == L"HEAD";
+    const bool is_options = method_view == L"OPTIONS";
+    CoTaskMemFree(method);
+    if (is_options) {
+        ComPtr<ICoreWebView2WebResourceResponse> response;
+        const auto response_headers = std::wstring(project_video_cors_headers) +
+            L"Access-Control-Allow-Methods: GET, HEAD\r\n"
+            L"Access-Control-Allow-Headers: Range\r\n"
+            L"Content-Length: 0\r\n";
+        result = state_.environment->CreateWebResourceResponse(
+            nullptr, 204, L"No Content", response_headers.c_str(), &response);
+        if (FAILED(result)) return result;
+        return args->put_Response(response.Get());
+    }
+    if (!is_get && !is_head) {
+        ComPtr<ICoreWebView2WebResourceResponse> response;
+        const auto response_headers = std::wstring(project_video_cors_headers) +
+            L"Allow: GET, HEAD, OPTIONS\r\nContent-Length: 0\r\n";
+        result = state_.environment->CreateWebResourceResponse(
+            nullptr, 405, L"Method Not Allowed", response_headers.c_str(),
+            &response);
+        if (FAILED(result)) return result;
+        return args->put_Response(response.Get());
+    }
+
+    const auto& video = state_.project->videos[*asset_index];
+    const auto status = transcribe::inspect_project_video(video, state_.project_path);
+    if (status.availability !=
+        transcribe::ProjectVideoAvailability::Available) {
+        ComPtr<ICoreWebView2WebResourceResponse> response;
+        const auto response_headers =
+            std::wstring(project_video_cors_headers) + L"Content-Length: 0\r\n";
+        result = state_.environment->CreateWebResourceResponse(
+            nullptr, 404, L"Not Found", response_headers.c_str(),
+            &response);
+        if (FAILED(result)) return result;
+        return args->put_Response(response.Get());
+    }
+
+    try {
+        const auto asset_size = std::filesystem::file_size(status.path);
+        if (asset_size == 0) {
+            ComPtr<ICoreWebView2WebResourceResponse> response;
+            const auto response_headers =
+                std::wstring(project_video_cors_headers) + L"Content-Length: 0\r\n";
+            result = state_.environment->CreateWebResourceResponse(
+                nullptr, 404, L"Not Found", response_headers.c_str(),
+                &response);
+            if (FAILED(result)) return result;
+            return args->put_Response(response.Get());
+        }
+        ComPtr<ICoreWebView2HttpRequestHeaders> headers;
+        result = request->get_Headers(&headers);
+        if (FAILED(result)) return result;
+        BOOL has_range = FALSE;
+        result = headers->Contains(L"Range", &has_range);
+        if (FAILED(result)) return result;
+        std::wstring range_header;
+        if (has_range) {
+            LPWSTR value = nullptr;
+            result = headers->GetHeader(L"Range", &value);
+            if (FAILED(result)) return result;
+            range_header = value ? value : L"";
+            CoTaskMemFree(value);
+        }
+        const auto parsed_range = transcribe::gui::parse_project_video_range(
+            range_header, asset_size);
+        if (parsed_range.kind ==
+            transcribe::gui::ProjectVideoRangeKind::Invalid) {
+            const auto response_headers =
+                std::wstring(project_video_cors_headers) +
+                L"Content-Range: bytes */" + std::to_wstring(asset_size) +
+                L"\r\nContent-Length: 0\r\n";
+            ComPtr<ICoreWebView2WebResourceResponse> response;
+            result = state_.environment->CreateWebResourceResponse(
+                nullptr, 416, L"Range Not Satisfiable",
+                response_headers.c_str(), &response);
+            if (FAILED(result)) return result;
+            return args->put_Response(response.Get());
+        }
+
+        const bool partial =
+            parsed_range.kind == transcribe::gui::ProjectVideoRangeKind::Valid;
+        const auto first = partial ? parsed_range.range.first : 0;
+        const auto last = partial ? parsed_range.range.last : asset_size - 1;
+        const auto content_length = last - first + 1;
+        ComPtr<IStream> content;
+        if (is_get) {
+            result = transcribe::gui::open_project_video_range_stream(
+                status.path, first, content_length, &content);
+            if (FAILED(result)) {
+                throw std::runtime_error(
+                    "Could not open the requested video byte range (HRESULT " +
+                    std::to_string(static_cast<unsigned long>(result)) + ").");
+            }
+        }
+        std::wstring response_headers = std::wstring(project_video_cors_headers) +
+            L"Content-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: " +
+            std::to_wstring(content_length) + L"\r\n";
+        const auto status_code = partial ? 206 : 200;
+        const wchar_t* reason = partial ? L"Partial Content" : L"OK";
+        if (partial) {
+            response_headers += L"Content-Range: bytes " +
+                std::to_wstring(first) + L"-" + std::to_wstring(last) +
+                L"/" + std::to_wstring(asset_size) + L"\r\n";
+        }
+        ComPtr<ICoreWebView2WebResourceResponse> response;
+        result = state_.environment->CreateWebResourceResponse(
+            content.Get(), status_code, reason, response_headers.c_str(),
+            &response);
+        if (FAILED(result)) return result;
+        return args->put_Response(response.Get());
+    } catch (const std::exception& error) {
+        post_error(state_, std::string("Project video request failed: ") + error.what());
+        ComPtr<ICoreWebView2WebResourceResponse> response;
+        const auto response_headers =
+            std::wstring(project_video_cors_headers) + L"Content-Length: 0\r\n";
+        result = state_.environment->CreateWebResourceResponse(
+            nullptr, 500, L"Internal Server Error", response_headers.c_str(),
+            &response);
+        if (FAILED(result)) return result;
+        return args->put_Response(response.Get());
+    }
 }
 
 HRESULT WebMessageReceived::Invoke(
@@ -5270,7 +6409,7 @@ void drain_live_bridge(AppState& state) {
         bridge->ui_dispatch_samples_ms, bridge->ui_dispatch_sample_count);
 
     auto batch = session->poll_events();
-    const auto metrics = session->metrics();
+    auto metrics = session->metrics();
     const auto session_state = session->state();
     const double recording_seconds =
         static_cast<double>(session->ingested_frames()) / bridge->sample_rate;
@@ -5333,7 +6472,9 @@ void drain_live_bridge(AppState& state) {
         fingerings = bridge->fingerings;
         driver_input_latency_ms = bridge->driver_input_latency_ms;
         callback_period_ms = bridge->callback_period_ms;
+        metrics.video = bridge->video_health;
         message = bridge->coalescer.take(metrics, capture_state, status);
+        message.video = bridge->video_health;
         final_batch = session_state == transcribe::live::LiveState::Finished ||
                       session_state == transcribe::live::LiveState::AnalysisFailed ||
                       session_state == transcribe::live::LiveState::Cancelled;
@@ -5510,6 +6651,16 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         return 0;
     }
     case WM_TIMER:
+        if (wparam == camera_preview_timer) {
+            try {
+                publish_camera_preview(*state);
+            } catch (const std::exception& error) {
+                stop_camera_preview(*state, false);
+                post_json(*state, L"{\"type\":\"camera-preview-error\",\"message\":\"" +
+                    json_escape(from_utf8_lossy(error.what())) + L"\"}");
+            }
+            return 0;
+        }
         if (wparam == playback_timer) {
             poll_native_playback(*state);
             return 0;
@@ -5540,6 +6691,39 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
             return 0;
         }
         break;
+    case message_calibration_detection: {
+        std::unique_ptr<CalibrationDetectionMessage> result(
+            reinterpret_cast<CalibrationDetectionMessage*>(lparam));
+        if (state->worker.joinable()) state->worker.join();
+        state->busy = false;
+        std::wostringstream json;
+        json << std::setprecision(17)
+             << L"{\"type\":\"video-calibration-onsets\",\"video_id\":\""
+             << json_escape(from_utf8(result->candidates.video_id))
+             << L"\",\"success\":" << (result->error.empty() ? L"true" : L"false");
+        if (result->error.empty()) {
+            state->calibration_candidates = std::move(result->candidates);
+            const auto& candidates = *state->calibration_candidates;
+            json << L",\"sample_rate\":" << candidates.audio_sample_rate
+                 << L",\"onsets\":[";
+            for (std::size_t index = 0; index < candidates.onsets.size(); ++index) {
+                if (index) json << L',';
+                const auto& onset = candidates.onsets[index];
+                json << L"{\"audio_frame\":\"" << onset.audio_frame
+                     << L"\",\"seconds\":"
+                     << static_cast<double>(onset.audio_frame) / candidates.audio_sample_rate
+                     << L",\"strength\":" << onset.strength
+                     << L",\"uncertainty_seconds\":" << onset.uncertainty_seconds << L'}';
+            }
+            json << L']';
+        } else {
+            json << L",\"error\":\"" << json_escape(from_utf8_lossy(result->error)) << L'"';
+        }
+        json << L'}';
+        post_json(*state, json.str());
+        if (state->close_when_done) DestroyWindow(window);
+        return 0;
+    }
     case message_complete: {
         std::unique_ptr<CompletionMessage> completion(
             reinterpret_cast<CompletionMessage*>(lparam));
@@ -5659,10 +6843,13 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 if (completion->live_capture) {
                     state->live_document = std::move(completion->live_document);
                     state->live_recording = std::move(completion->live_recording);
+                    state->live_video_recording =
+                        std::move(completion->live_video_recording);
                     state->live_backend_id = completion->live_backend_id;
                 } else if (completion->result.score.source_id != "live-capture") {
                     state->live_document.reset();
                     state->live_recording = {};
+                    state->live_video_recording.reset();
                     state->live_backend_id.clear();
                 }
                 if (completion->refinement_undo) {
@@ -5674,6 +6861,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                 state->proposal_result.reset();
                 state->proposal_live_document.reset();
                 state->proposal_live_recording = {};
+                state->proposal_live_video_recording.reset();
                 state->proposal_live_backend_id.clear();
             } else if (completion->live_capture &&
                        !completion->refinement_applied &&
@@ -5682,6 +6870,8 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                     std::move(completion->live_document);
                 state->proposal_live_recording =
                     std::move(completion->live_recording);
+                state->proposal_live_video_recording =
+                    std::move(completion->live_video_recording);
                 state->proposal_live_backend_id =
                     completion->live_backend_id;
             }
@@ -5763,11 +6953,14 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                             std::move(completion->live_document);
                         state->proposal_live_recording =
                             std::move(completion->live_recording);
+                        state->proposal_live_video_recording =
+                            std::move(completion->live_video_recording);
                         state->proposal_live_backend_id =
                             completion->live_backend_id;
                     } else {
                         state->proposal_live_document.reset();
                         state->proposal_live_recording = {};
+                        state->proposal_live_video_recording.reset();
                         state->proposal_live_backend_id.clear();
                     }
                 } else {
@@ -5790,17 +6983,22 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
                             std::move(completion->live_document);
                         state->live_recording =
                             std::move(completion->live_recording);
+                        state->live_video_recording =
+                            std::move(completion->live_video_recording);
                         state->live_backend_id = completion->live_backend_id;
                     } else if (completion->result.score.source_id !=
                                "live-capture") {
                         state->live_document.reset();
                         state->live_recording = {};
+                        state->live_video_recording.reset();
                         state->live_backend_id.clear();
                     }
                 }
             } else if (completion->live_capture) {
                 state->live_document = std::move(completion->live_document);
                 state->live_recording = std::move(completion->live_recording);
+                state->live_video_recording =
+                    std::move(completion->live_video_recording);
                 state->live_backend_id = completion->live_backend_id;
             }
             post_json(*state, result_json(*completion));
@@ -5845,6 +7043,7 @@ LRESULT CALLBACK window_proc(HWND window, UINT message, WPARAM wparam, LPARAM lp
         DestroyWindow(window);
         return 0;
     case WM_DESTROY:
+        stop_camera_preview(*state, false);
         stop_native_playback(*state);
         if (state->live_session_timer_active) {
             KillTimer(window, live_session_timer);

@@ -133,13 +133,17 @@ independent holdout.
 
 ## Manual acceptance record
 
-The report accepts a schema-v1 JSON file with one status per critical GUI
-workflow. Values are `pass`, `fail`, or `not_run`; evidence notes are
+The report accepts schema-v1 and schema-v2 JSON records. Version 1 remains
+readable and requires the original six live-workflow checks. Version 2 uses
+those same required checks and adds the ten video checks listed in the
+[manual acceptance procedure](live-manual-acceptance.md). Omitted video checks
+default to `not_run`; a v1 all-pass record therefore cannot imply video
+acceptance. Values are `pass`, `fail`, or `not_run`; evidence notes are
 recommended. All checks must pass for manual acceptance to pass.
 
 ```json
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "operator": "release tester",
   "date": "YYYY-MM-DD",
   "checks": {
@@ -154,7 +158,8 @@ recommended. All checks must pass for manual acceptance to pass.
 ```
 
 Supply it with `--manual-acceptance path\to\acceptance.json`. A malformed,
-incomplete, or extra check is rejected.
+incomplete legacy check, unknown check, or invalid status is rejected. Video
+checks may be omitted and remain pending until run and recorded.
 
 ## Report states and limitations
 

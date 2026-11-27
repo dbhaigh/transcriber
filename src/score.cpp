@@ -7,8 +7,10 @@
 #include <iomanip>
 #include <limits>
 #include <map>
+#include <set>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
 #include <unordered_map>
 #include <unordered_set>
@@ -616,7 +618,8 @@ class JsonValue {
 public:
     using Object = std::map<std::string, JsonValue>;
     using Array = std::vector<JsonValue>;
-    using Data = std::variant<std::nullptr_t, bool, double, std::string, Array, Object>;
+    using Data = std::variant<std::nullptr_t, bool, std::int64_t, std::uint64_t,
+                              double, std::string, Array, Object>;
 
     explicit JsonValue(Data data) : data_(std::move(data)) {}
     const Data& data() const { return data_; }
@@ -803,7 +806,7 @@ private:
         fail("Unterminated string.");
     }
 
-    double parse_number() {
+    JsonValue::Data parse_number() {
         const auto first = position_;
         if (consume('-')) {}
         if (consume('0')) {
@@ -831,8 +834,28 @@ private:
                    input_[position_] <= '9') ++position_;
             if (exponent_start == position_) fail("Exponent requires a digit.");
         }
-        double result = 0;
         const auto text = input_.substr(first, position_ - first);
+        if (text.find_first_of(".eE") == std::string_view::npos) {
+            if (text.front() == '-') {
+                std::int64_t result{};
+                const auto parsed =
+                    std::from_chars(text.data(), text.data() + text.size(), result);
+                if (parsed.ec != std::errc{} ||
+                    parsed.ptr != text.data() + text.size()) {
+                    fail("Integer is out of range.");
+                }
+                return result;
+            }
+            std::uint64_t result{};
+            const auto parsed =
+                std::from_chars(text.data(), text.data() + text.size(), result);
+            if (parsed.ec != std::errc{} ||
+                parsed.ptr != text.data() + text.size()) {
+                fail("Integer is out of range.");
+            }
+            return result;
+        }
+        double result = 0;
         const auto parsed = std::from_chars(text.data(), text.data() + text.size(), result);
         if (parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
             !std::isfinite(result)) fail("Invalid or nonfinite number.");
@@ -868,11 +891,24 @@ const JsonValue* optional_field(const JsonValue::Object& values, const char* nam
 
 double number(const JsonValue& value, const char* name) {
     const auto* result = std::get_if<double>(&value.data());
-    if (result == nullptr) throw std::invalid_argument(std::string("Expected number for ") + name + ".");
-    return *result;
+    if (result != nullptr) return *result;
+    if (const auto* signed_result = std::get_if<std::int64_t>(&value.data()))
+        return static_cast<double>(*signed_result);
+    if (const auto* unsigned_result = std::get_if<std::uint64_t>(&value.data()))
+        return static_cast<double>(*unsigned_result);
+    throw std::invalid_argument(std::string("Expected number for ") + name + ".");
 }
 
 std::int64_t integer(const JsonValue& value, const char* name) {
+    if (const auto* result = std::get_if<std::int64_t>(&value.data()))
+        return *result;
+    if (const auto* result = std::get_if<std::uint64_t>(&value.data())) {
+        if (*result > static_cast<std::uint64_t>(
+                std::numeric_limits<std::int64_t>::max())) {
+            throw std::invalid_argument(std::string("Integer out of range for ") + name + ".");
+        }
+        return static_cast<std::int64_t>(*result);
+    }
     const double parsed = number(value, name);
     constexpr double minimum = -9223372036854775808.0;
     constexpr double maximum_exclusive = 9223372036854775808.0;
@@ -893,6 +929,14 @@ int int_value(const JsonValue& value, const char* name) {
 }
 
 std::uint64_t uint64_value(const JsonValue& value, const char* name) {
+    if (const auto* result = std::get_if<std::uint64_t>(&value.data()))
+        return *result;
+    if (const auto* result = std::get_if<std::int64_t>(&value.data())) {
+        if (*result < 0) {
+            throw std::invalid_argument(std::string("Expected nonnegative integer for ") + name + ".");
+        }
+        return static_cast<std::uint64_t>(*result);
+    }
     const auto parsed = integer(value, name);
     if (parsed < 0) {
         throw std::invalid_argument(std::string("Expected nonnegative integer for ") + name + ".");
@@ -2289,6 +2333,389 @@ std::string project_checksum(std::string_view payload) {
     return output.str();
 }
 
+std::string video_policy_name(ProjectVideoPolicy policy) {
+    switch (policy) {
+    case ProjectVideoPolicy::ExternalReference: return "external-reference";
+    case ProjectVideoPolicy::ProjectCopy: return "project-copy";
+    }
+    throw std::invalid_argument("Project video policy is invalid.");
+}
+
+std::string clock_provenance_name(media::ClockMappingProvenance provenance) {
+    switch (provenance) {
+    case media::ClockMappingProvenance::Unestimated: return "unestimated";
+    case media::ClockMappingProvenance::ArrivalTimeEstimate: return "arrival-time";
+    case media::ClockMappingProvenance::CalibrationEvent: return "calibration";
+    case media::ClockMappingProvenance::ManualAdjustment: return "manual";
+    }
+    throw std::invalid_argument("Project video clock provenance is invalid.");
+}
+
+std::string video_gap_kind_name(ProjectVideoGapKind kind) {
+    switch (kind) {
+    case ProjectVideoGapKind::DroppedFrame: return "dropped-frame";
+    case ProjectVideoGapKind::Discontinuity: return "discontinuity";
+    }
+    throw std::invalid_argument("Project video gap kind is invalid.");
+}
+
+std::string visual_observation_state_name(
+    VisualFingeringObservationState state) {
+    switch (state) {
+    case VisualFingeringObservationState::Visible: return "visible";
+    case VisualFingeringObservationState::Occluded: return "occluded";
+    case VisualFingeringObservationState::Unknown: return "unknown";
+    }
+    throw std::invalid_argument("Visual fingering observation state is invalid.");
+}
+
+VisualFingeringObservationState read_visual_observation_state(
+    std::string_view value) {
+    if (value == "visible") return VisualFingeringObservationState::Visible;
+    if (value == "occluded") return VisualFingeringObservationState::Occluded;
+    if (value == "unknown") return VisualFingeringObservationState::Unknown;
+    throw std::invalid_argument("Visual fingering observation state is not supported.");
+}
+
+ProjectFretboardCalibration read_project_fretboard_calibration(
+    const JsonValue& value) {
+    const auto& fields = object(value, "fretboard calibration");
+    const auto point = [](const JsonValue& point_value) {
+        const auto& coordinates = object(point_value, "fretboard point");
+        return ProjectFretboardPoint{
+            number(field(coordinates, "x"), "fretboard point x"),
+            number(field(coordinates, "y"), "fretboard point y")};
+    };
+    ProjectFretboardCalibration calibration;
+    calibration.reference_epoch = uint64_value(
+        field(fields, "reference_epoch"), "fretboard epoch");
+    calibration.reference_frame = uint64_value(
+        field(fields, "reference_frame"), "fretboard frame");
+    calibration.reference_fret = uint32_value(
+        field(fields, "reference_fret"), "reference fret");
+    calibration.string_count = uint32_value(
+        field(fields, "string_count"), "fretboard string count");
+    calibration.nut_bass_edge = point(field(fields, "nut_bass_edge"));
+    calibration.nut_treble_edge = point(field(fields, "nut_treble_edge"));
+    calibration.reference_treble_edge = point(
+        field(fields, "reference_treble_edge"));
+    calibration.reference_bass_edge = point(
+        field(fields, "reference_bass_edge"));
+    return calibration;
+}
+
+void write_project_fretboard_calibration(
+    std::ostream& output, const ProjectFretboardCalibration& calibration) {
+    const auto write_point = [&output](
+        std::string_view name, const ProjectFretboardPoint& point) {
+        output << ',';
+        json_string(output, name);
+        output << ":{\"x\":";
+        json_number(output, point.x);
+        output << ",\"y\":";
+        json_number(output, point.y);
+        output << '}';
+    };
+    output << "{\"reference_epoch\":" << calibration.reference_epoch
+           << ",\"reference_frame\":" << calibration.reference_frame
+           << ",\"reference_fret\":" << calibration.reference_fret
+           << ",\"string_count\":" << calibration.string_count;
+    write_point("nut_bass_edge", calibration.nut_bass_edge);
+    write_point("nut_treble_edge", calibration.nut_treble_edge);
+    write_point("reference_treble_edge", calibration.reference_treble_edge);
+    write_point("reference_bass_edge", calibration.reference_bass_edge);
+    output << '}';
+}
+
+void write_visual_fingering_observation(
+    std::ostream& output, const VisualFingeringObservation& observation) {
+    output << "{\"id\":";
+    json_string(output, observation.id);
+    output << ",\"note_id\":";
+    json_string(output, observation.note_id);
+    output << ",\"video_id\":";
+    json_string(output, observation.video_id);
+    output << ",\"epoch\":" << observation.epoch
+           << ",\"first_frame\":" << observation.first_frame
+           << ",\"last_frame\":" << observation.last_frame
+           << ",\"state\":";
+    json_string(output, visual_observation_state_name(observation.state));
+    output << ",\"source\":";
+    json_string(output, observation.source);
+    output << ",\"candidates\":[";
+    for (std::size_t index = 0; index < observation.candidates.size(); ++index) {
+        if (index) output << ',';
+        const auto& candidate = observation.candidates[index];
+        output << "{\"string\":" << candidate.string_number
+               << ",\"fret\":" << candidate.fret << ",\"raw_score\":";
+        if (candidate.raw_score) json_number(output, *candidate.raw_score);
+        else output << "null";
+        output << '}';
+    }
+    output << "],\"calibration\":";
+    if (observation.calibration) {
+        write_project_fretboard_calibration(output, *observation.calibration);
+    } else {
+        output << "null";
+    }
+    output << '}';
+}
+
+VisualFingeringObservation read_visual_fingering_observation(
+    const JsonValue& value) {
+    const auto& fields = object(value, "visual fingering observation");
+    VisualFingeringObservation observation;
+    observation.id = string(field(fields, "id"), "visual observation id");
+    observation.note_id = string(field(fields, "note_id"), "visual observation note");
+    observation.video_id = string(field(fields, "video_id"), "visual observation video");
+    observation.epoch = uint64_value(field(fields, "epoch"), "visual observation epoch");
+    observation.first_frame = uint64_value(
+        field(fields, "first_frame"), "visual observation first frame");
+    observation.last_frame = uint64_value(
+        field(fields, "last_frame"), "visual observation last frame");
+    observation.state = read_visual_observation_state(
+        string(field(fields, "state"), "visual observation state"));
+    observation.source = string(field(fields, "source"), "visual observation source");
+    for (const auto& entry : array(
+             field(fields, "candidates"), "visual fingering candidates")) {
+        const auto& candidate_fields = object(entry, "visual fingering candidate");
+        VisualFingeringCandidate candidate;
+        candidate.string_number = int_value(
+            field(candidate_fields, "string"), "visual string");
+        candidate.fret = int_value(field(candidate_fields, "fret"), "visual fret");
+        const auto& raw_score = field(candidate_fields, "raw_score");
+        if (!is_null(raw_score)) {
+            candidate.raw_score = number(raw_score, "raw visual score");
+        }
+        observation.candidates.push_back(std::move(candidate));
+    }
+    const auto& calibration = field(fields, "calibration");
+    if (!is_null(calibration)) {
+        observation.calibration =
+            read_project_fretboard_calibration(calibration);
+    }
+    return observation;
+}
+
+media::ClockMapping read_project_clock_mapping(const JsonValue& value) {
+    const auto& fields = object(value, "clock mapping");
+    media::ClockMapping mapping;
+    mapping.stream_id = string(field(fields, "stream_id"), "mapping stream id");
+    mapping.epoch = uint64_value(field(fields, "epoch"), "mapping epoch");
+    const auto provenance = string(field(fields, "provenance"), "mapping provenance");
+    if (provenance == "unestimated") {
+        mapping.provenance = media::ClockMappingProvenance::Unestimated;
+    } else if (provenance == "arrival-time") {
+        mapping.provenance = media::ClockMappingProvenance::ArrivalTimeEstimate;
+    } else if (provenance == "calibration") {
+        mapping.provenance = media::ClockMappingProvenance::CalibrationEvent;
+    } else if (provenance == "manual") {
+        mapping.provenance = media::ClockMappingProvenance::ManualAdjustment;
+    } else {
+        throw std::invalid_argument("Project video clock provenance is not supported.");
+    }
+    mapping.stream_origin = media::MonotonicTime(
+        integer(field(fields, "stream_origin_ns"), "stream origin"));
+    mapping.valid_stream_start = media::MonotonicTime(
+        integer(field(fields, "valid_stream_start_ns"), "valid stream start"));
+    mapping.valid_stream_end = media::MonotonicTime(
+        integer(field(fields, "valid_stream_end_ns"), "valid stream end"));
+    mapping.audio_time_at_stream_origin_seconds =
+        number(field(fields, "audio_time_at_stream_origin_seconds"), "audio origin");
+    mapping.valid_audio_start_seconds =
+        number(field(fields, "valid_audio_start_seconds"), "valid audio start");
+    mapping.valid_audio_end_seconds =
+        number(field(fields, "valid_audio_end_seconds"), "valid audio end");
+    mapping.drift_ppm = number(field(fields, "drift_ppm"), "clock drift");
+    mapping.residual_error_seconds =
+        optional_number(fields, "residual_error_seconds");
+    return mapping;
+}
+
+void write_project_clock_mapping(std::ostream& output,
+                                 const media::ClockMapping& mapping) {
+    output << "{\"stream_id\":";
+    json_string(output, mapping.stream_id);
+    output << ",\"epoch\":" << mapping.epoch << ",\"provenance\":";
+    json_string(output, clock_provenance_name(mapping.provenance));
+    output << ",\"stream_origin_ns\":" << mapping.stream_origin.count()
+           << ",\"valid_stream_start_ns\":" << mapping.valid_stream_start.count()
+           << ",\"valid_stream_end_ns\":" << mapping.valid_stream_end.count()
+           << ",\"audio_time_at_stream_origin_seconds\":";
+    json_number(output, mapping.audio_time_at_stream_origin_seconds);
+    output << ",\"valid_audio_start_seconds\":";
+    json_number(output, mapping.valid_audio_start_seconds);
+    output << ",\"valid_audio_end_seconds\":";
+    json_number(output, mapping.valid_audio_end_seconds);
+    output << ",\"drift_ppm\":";
+    json_number(output, mapping.drift_ppm);
+    output << ",\"residual_error_seconds\":";
+    if (mapping.residual_error_seconds)
+        json_number(output, *mapping.residual_error_seconds);
+    else
+        output << "null";
+    output << '}';
+}
+
+ProjectVideo read_project_video(const JsonValue& value,
+                                std::uint32_t schema_version) {
+    const auto& fields = object(value, "video");
+    ProjectVideo video;
+    video.id = string(field(fields, "id"), "video id");
+    const auto policy = string(field(fields, "policy"), "video policy");
+    if (policy == "external-reference") {
+        video.policy = ProjectVideoPolicy::ExternalReference;
+    } else if (policy == "project-copy") {
+        video.policy = ProjectVideoPolicy::ProjectCopy;
+    } else {
+        throw std::invalid_argument("Project video policy is not supported.");
+    }
+    video.reference_path = string(field(fields, "reference_path"), "video reference");
+    video.relative_to_project =
+        boolean(field(fields, "relative_to_project"), "video relative_to_project");
+    video.container = string(field(fields, "container"), "video container");
+    video.codec = string(field(fields, "codec"), "video codec");
+    video.width = uint32_value(field(fields, "width"), "video width");
+    video.height = uint32_value(field(fields, "height"), "video height");
+    video.nominal_fps = number(field(fields, "nominal_fps"), "video nominal_fps");
+    video.frame_count = uint64_value(field(fields, "frame_count"), "video frame_count");
+    video.duration_seconds = number(field(fields, "duration_seconds"), "video duration");
+    video.file_size_bytes = uint64_value(field(fields, "file_size_bytes"), "video file size");
+    video.modified_time_milliseconds =
+        integer(field(fields, "modified_time_milliseconds"), "video modified time");
+    video.camera_description = optional_string(fields, "camera_description");
+    if (schema_version >= 5) {
+        const auto& calibration_value = field(fields, "fretboard_calibration");
+        if (!is_null(calibration_value)) {
+            video.fretboard_calibration =
+                read_project_fretboard_calibration(calibration_value);
+        }
+    }
+    for (const auto& segment_value : array(field(fields, "segments"), "video segments")) {
+        const auto& segment_fields = object(segment_value, "video segment");
+        ProjectVideoSegment segment;
+        segment.stream_id = string(field(segment_fields, "stream_id"), "stream id");
+        segment.epoch = uint64_value(field(segment_fields, "epoch"), "segment epoch");
+        segment.first_frame = uint64_value(field(segment_fields, "first_frame"), "first frame");
+        segment.frame_count = uint64_value(field(segment_fields, "frame_count"), "segment frame count");
+        segment.first_presentation_time = media::MonotonicTime(
+            integer(field(segment_fields, "first_presentation_ns"), "first presentation time"));
+        segment.last_presentation_time = media::MonotonicTime(
+            integer(field(segment_fields, "last_presentation_ns"), "last presentation time"));
+        segment.clock_mapping =
+            read_project_clock_mapping(field(segment_fields, "clock_mapping"));
+        if (schema_version >= 4) {
+            const auto& calibration_value = field(segment_fields, "calibration");
+            if (!is_null(calibration_value)) {
+                const auto& calibration_fields = object(calibration_value, "video calibration");
+                ProjectVideoCalibration calibration;
+                calibration.audio_sample_rate = uint32_value(
+                    field(calibration_fields, "audio_sample_rate"), "calibration sample rate");
+                calibration.drift_estimated = boolean(
+                    field(calibration_fields, "drift_estimated"), "calibration drift estimated");
+                calibration.audio_onset_uncertainty_seconds = number(
+                    field(calibration_fields, "audio_onset_uncertainty_seconds"),
+                    "calibration audio uncertainty");
+                for (const auto& event_value :
+                     array(field(calibration_fields, "events"), "calibration events")) {
+                    const auto& event = object(event_value, "calibration event");
+                    calibration.events.push_back({
+                        uint64_value(field(event, "audio_frame"), "calibration audio frame"),
+                        uint64_value(field(event, "video_frame"), "calibration video frame"),
+                        media::MonotonicTime(integer(
+                            field(event, "video_presentation_ns"), "calibration presentation time")),
+                        number(field(event, "residual_seconds"), "calibration residual")});
+                }
+                segment.calibration = std::move(calibration);
+            }
+            const auto& prior_value = field(segment_fields, "manual_adjustment_prior");
+            if (!is_null(prior_value)) {
+                segment.manual_adjustment_prior = read_project_clock_mapping(prior_value);
+            }
+        }
+        video.segments.push_back(std::move(segment));
+    }
+    for (const auto& gap_value : array(field(fields, "gaps"), "video gaps")) {
+        const auto& gap_fields = object(gap_value, "video gap");
+        const auto kind = string(field(gap_fields, "kind"), "gap kind");
+        ProjectVideoGap gap;
+        gap.epoch = uint64_value(field(gap_fields, "epoch"), "gap epoch");
+        gap.frame_index = uint64_value(field(gap_fields, "frame_index"), "gap frame");
+        if (kind == "dropped-frame") {
+            gap.kind = ProjectVideoGapKind::DroppedFrame;
+        } else if (kind == "discontinuity") {
+            gap.kind = ProjectVideoGapKind::Discontinuity;
+        } else {
+            throw std::invalid_argument("Project video gap kind is not supported.");
+        }
+        video.gaps.push_back(gap);
+    }
+    return video;
+}
+
+void validate_project_fretboard_calibration(
+    const ProjectVideo& video,
+    const ProjectFretboardCalibration& calibration) {
+    const auto segment = std::find_if(
+        video.segments.begin(), video.segments.end(),
+        [&calibration](const auto& item) {
+            return item.epoch == calibration.reference_epoch;
+        });
+    const std::array<ProjectFretboardPoint, 4> corners{
+        calibration.nut_bass_edge,
+        calibration.reference_bass_edge,
+        calibration.reference_treble_edge,
+        calibration.nut_treble_edge};
+    if (calibration.reference_fret == 0 || calibration.reference_fret > 24 ||
+        calibration.string_count < 2 || calibration.string_count > 12 ||
+        segment == video.segments.end() ||
+        calibration.reference_frame < segment->first_frame ||
+        calibration.reference_frame - segment->first_frame >= segment->frame_count ||
+        std::any_of(video.gaps.begin(), video.gaps.end(),
+            [&calibration](const auto& gap) {
+                return gap.epoch == calibration.reference_epoch &&
+                    gap.frame_index == calibration.reference_frame;
+            })) {
+        throw std::invalid_argument(
+            "Project fretboard calibration frame or settings are invalid.");
+    }
+    for (const auto& corner : corners) {
+        if (!std::isfinite(corner.x) || !std::isfinite(corner.y) ||
+            corner.x < 0 || corner.x > 1 || corner.y < 0 || corner.y > 1) {
+            throw std::invalid_argument(
+                "Project fretboard calibration point is outside the video frame.");
+        }
+    }
+    double orientation = 0;
+    for (std::size_t index = 0; index < corners.size(); ++index) {
+        const auto& first = corners[index];
+        const auto& second = corners[(index + 1) % corners.size()];
+        const auto& third = corners[(index + 2) % corners.size()];
+        const double cross =
+            (second.x - first.x) * (third.y - second.y) -
+            (second.y - first.y) * (third.x - second.x);
+        if (std::abs(cross) < 1e-8 ||
+            (orientation != 0 && cross * orientation <= 0)) {
+            throw std::invalid_argument(
+                "Project fretboard calibration corners must form a convex quadrilateral.");
+        }
+        orientation = cross;
+    }
+    const double twice_area =
+        std::abs(corners[0].x * corners[1].y -
+                 corners[1].x * corners[0].y +
+                 corners[1].x * corners[2].y -
+                 corners[2].x * corners[1].y +
+                 corners[2].x * corners[3].y -
+                 corners[3].x * corners[2].y +
+                 corners[3].x * corners[0].y -
+                 corners[0].x * corners[3].y);
+    if (twice_area < 1e-5) {
+        throw std::invalid_argument(
+            "Project fretboard calibration area is too small to be useful.");
+    }
+}
+
 } // namespace
 
 void validate_project_document(const ProjectDocument& project) {
@@ -2322,6 +2749,182 @@ void validate_project_document(const ProjectDocument& project) {
         (project.audio.frame_count > 0 && project.audio.sample_rate == 0)) {
         throw std::invalid_argument("Project recording metadata is invalid.");
     }
+    if (project.videos.size() > maximum_project_videos) {
+        throw std::length_error("Project contains too many video assets.");
+    }
+    std::unordered_set<std::string> video_ids;
+    for (const auto& video : project.videos) {
+        (void)video_policy_name(video.policy);
+        if (video.id.empty() || video.id.size() > 256 ||
+            !video_ids.insert(video.id).second ||
+            video.reference_path.empty() || !valid_project_path(video.reference_path) ||
+            (video.relative_to_project && !contained_project_path(video.reference_path)) ||
+            (video.policy == ProjectVideoPolicy::ProjectCopy && !video.relative_to_project) ||
+            video.container.empty() || video.container.size() > 128 ||
+            video.codec.empty() || video.codec.size() > 128 ||
+            video.width == 0 || video.width > 32768 ||
+            video.height == 0 || video.height > 32768 ||
+            !std::isfinite(video.nominal_fps) || video.nominal_fps <= 0 ||
+            video.nominal_fps > 1000 || video.frame_count == 0 ||
+            !std::isfinite(video.duration_seconds) || video.duration_seconds <= 0 ||
+            video.duration_seconds > 604800 || video.file_size_bytes == 0 ||
+            video.segments.empty() || video.segments.size() > 4096 ||
+            video.gaps.size() > 1000000 ||
+            (video.camera_description && video.camera_description->size() > 4096)) {
+            throw std::invalid_argument("Project video metadata or reference is invalid.");
+        }
+        std::set<std::uint64_t> epochs;
+        for (const auto& segment : video.segments) {
+            if (segment.stream_id.empty() || segment.stream_id.size() > 256 ||
+                segment.frame_count == 0 ||
+                segment.first_frame > std::numeric_limits<std::uint64_t>::max() -
+                    (segment.frame_count - 1) ||
+                segment.last_presentation_time < segment.first_presentation_time ||
+                !epochs.insert(segment.epoch).second) {
+                throw std::invalid_argument("Project video segment is invalid or duplicated.");
+            }
+            const auto validate_mapping = [&segment](const media::ClockMapping& mapping) {
+                if (mapping.stream_id != segment.stream_id || mapping.epoch != segment.epoch ||
+                    mapping.valid_stream_end < mapping.valid_stream_start ||
+                    mapping.valid_audio_start_seconds > mapping.valid_audio_end_seconds ||
+                    mapping.valid_audio_start_seconds < 0 ||
+                    !std::isfinite(mapping.audio_time_at_stream_origin_seconds) ||
+                    !std::isfinite(mapping.valid_audio_start_seconds) ||
+                    !std::isfinite(mapping.valid_audio_end_seconds) ||
+                    !std::isfinite(mapping.drift_ppm) || std::abs(mapping.drift_ppm) > 100000 ||
+                    (mapping.residual_error_seconds &&
+                     (!std::isfinite(*mapping.residual_error_seconds) ||
+                      *mapping.residual_error_seconds < 0))) {
+                    throw std::invalid_argument("Project video clock mapping is invalid.");
+                }
+                (void)clock_provenance_name(mapping.provenance);
+                if (mapping.provenance != media::ClockMappingProvenance::Unestimated &&
+                    (mapping.valid_stream_start < segment.first_presentation_time ||
+                     mapping.valid_stream_end > segment.last_presentation_time)) {
+                    throw std::invalid_argument("Project video clock mapping bounds are invalid.");
+                }
+            };
+            validate_mapping(segment.clock_mapping);
+            if (segment.manual_adjustment_prior) {
+                if (segment.clock_mapping.provenance !=
+                        media::ClockMappingProvenance::ManualAdjustment ||
+                    segment.manual_adjustment_prior->provenance ==
+                        media::ClockMappingProvenance::Unestimated) {
+                    throw std::invalid_argument("Project video manual adjustment history is invalid.");
+                }
+                validate_mapping(*segment.manual_adjustment_prior);
+            }
+            if (segment.calibration) {
+                const auto& calibration = *segment.calibration;
+                if (calibration.audio_sample_rate == 0 ||
+                    calibration.audio_sample_rate > 768000 ||
+                    (project.audio.sample_rate != 0 &&
+                     project.audio.sample_rate != calibration.audio_sample_rate) ||
+                    calibration.events.size() < 3 || calibration.events.size() > 256 ||
+                    !std::isfinite(calibration.audio_onset_uncertainty_seconds) ||
+                    calibration.audio_onset_uncertainty_seconds < 0 ||
+                    calibration.audio_onset_uncertainty_seconds > 10) {
+                    throw std::invalid_argument("Project video calibration metadata is invalid.");
+                }
+                for (std::size_t index = 0; index < calibration.events.size(); ++index) {
+                    const auto& event = calibration.events[index];
+                    if ((project.audio.frame_count > 0 &&
+                         event.audio_frame >= project.audio.frame_count) ||
+                        event.video_frame < segment.first_frame ||
+                        event.video_frame - segment.first_frame >= segment.frame_count ||
+                        event.video_presentation_time < segment.first_presentation_time ||
+                        event.video_presentation_time > segment.last_presentation_time ||
+                        !std::isfinite(event.residual_seconds) ||
+                        (index > 0 &&
+                         (event.audio_frame <= calibration.events[index - 1].audio_frame ||
+                          event.video_frame <= calibration.events[index - 1].video_frame ||
+                          event.video_presentation_time <=
+                              calibration.events[index - 1].video_presentation_time)) ||
+                        std::any_of(video.gaps.begin(), video.gaps.end(), [&](const auto& gap) {
+                            return gap.epoch == segment.epoch &&
+                                   gap.frame_index == event.video_frame;
+                        })) {
+                        throw std::invalid_argument("Project video calibration event is invalid.");
+                    }
+                }
+            }
+        }
+        std::set<std::tuple<std::uint64_t, std::uint64_t, ProjectVideoGapKind>> gaps;
+        for (const auto& gap : video.gaps) {
+            const auto segment = std::find_if(video.segments.begin(), video.segments.end(),
+                [&gap](const auto& item) { return item.epoch == gap.epoch; });
+            if (segment == video.segments.end() ||
+                gap.frame_index < segment->first_frame ||
+                gap.frame_index - segment->first_frame >= segment->frame_count ||
+                !gaps.emplace(gap.epoch, gap.frame_index, gap.kind).second) {
+                throw std::invalid_argument("Project video gap is invalid or duplicated.");
+            }
+            (void)video_gap_kind_name(gap.kind);
+        }
+        if (video.fretboard_calibration) {
+            const auto& calibration = *video.fretboard_calibration;
+            const auto segment = std::find_if(
+                video.segments.begin(), video.segments.end(),
+                [&calibration](const auto& item) {
+                    return item.epoch == calibration.reference_epoch;
+                });
+            const std::array<ProjectFretboardPoint, 4> corners{
+                calibration.nut_bass_edge,
+                calibration.reference_bass_edge,
+                calibration.reference_treble_edge,
+                calibration.nut_treble_edge};
+            if (calibration.reference_fret == 0 ||
+                calibration.reference_fret > 24 ||
+                calibration.string_count < 2 || calibration.string_count > 12 ||
+                segment == video.segments.end() ||
+                calibration.reference_frame < segment->first_frame ||
+                calibration.reference_frame - segment->first_frame >=
+                    segment->frame_count ||
+                std::any_of(video.gaps.begin(), video.gaps.end(),
+                    [&calibration](const auto& gap) {
+                        return gap.epoch == calibration.reference_epoch &&
+                            gap.frame_index == calibration.reference_frame;
+                    })) {
+                throw std::invalid_argument(
+                    "Project fretboard calibration frame or settings are invalid.");
+            }
+            for (const auto& corner : corners) {
+                if (!std::isfinite(corner.x) || !std::isfinite(corner.y) ||
+                    corner.x < 0 || corner.x > 1 || corner.y < 0 || corner.y > 1) {
+                    throw std::invalid_argument(
+                        "Project fretboard calibration point is outside the video frame.");
+                }
+            }
+            double orientation = 0;
+            for (std::size_t index = 0; index < corners.size(); ++index) {
+                const auto& first = corners[index];
+                const auto& second = corners[(index + 1) % corners.size()];
+                const auto& third = corners[(index + 2) % corners.size()];
+                const double cross =
+                    (second.x - first.x) * (third.y - second.y) -
+                    (second.y - first.y) * (third.x - second.x);
+                if (std::abs(cross) < 1e-8 ||
+                    (orientation != 0 && cross * orientation <= 0)) {
+                    throw std::invalid_argument(
+                        "Project fretboard calibration corners must form a convex quadrilateral.");
+                }
+                orientation = cross;
+            }
+            const double twice_area =
+                std::abs(corners[0].x * corners[1].y -
+                         corners[1].x * corners[0].y +
+                         corners[1].x * corners[2].y -
+                         corners[2].x * corners[1].y +
+                         corners[2].x * corners[3].y -
+                         corners[3].x * corners[2].y +
+                         corners[3].x * corners[0].y -
+                         corners[0].x * corners[3].y);
+            if (twice_area < 1e-5) {
+                throw std::invalid_argument(
+                    "Project fretboard calibration area is too small to be useful.");
+            }
+        }
+    }
     const auto& analysis = project.analysis;
     if (analysis.backend_identifier.empty() ||
         analysis.backend_identifier.size() > 1024 ||
@@ -2344,18 +2947,72 @@ void validate_project_document(const ProjectDocument& project) {
         analysis.fingering_alternatives > 16 || analysis.maximum_fret < 0 ||
         analysis.maximum_fret > 36 || analysis.preferred_position < 0 ||
         analysis.preferred_position > analysis.maximum_fret ||
+        !std::isfinite(analysis.visual_disagreement_cost) ||
+        analysis.visual_disagreement_cost < 0 ||
+        analysis.visual_disagreement_cost > 1000000 ||
         analysis.provider.empty() || analysis.provider.size() > 128 || analysis.model_version.size() > 1024) {
         throw std::invalid_argument("Project rhythm, model or fingering settings are invalid.");
     }
     std::unordered_map<std::string, const ScoreNote*> notes;
     for (const auto& note : project.score.notes) notes.emplace(note.id, &note);
-    if (project.annotations.size() > 4096 || project.fingering_alternatives.size() > 16)
+    if (project.annotations.size() > 4096 || project.fingering_alternatives.size() > 16 ||
+        project.visual_fingering_observations.size() > 100000)
         throw std::length_error("Project annotation or fingering alternative limit exceeded.");
     std::unordered_set<std::string> annotation_ids;
     for (const auto& item : project.annotations) {
         if (item.id.empty() || item.id.size() > 256 || !annotation_ids.insert(item.id).second ||
             item.text.size() > 16384 || (!item.note_id.empty() && !notes.contains(item.note_id)))
             throw std::invalid_argument("Project annotation is invalid or references a missing note.");
+    }
+    std::unordered_set<std::string> visual_observation_ids;
+    for (const auto& observation : project.visual_fingering_observations) {
+        const auto note = notes.find(observation.note_id);
+        const auto video = std::find_if(
+            project.videos.begin(), project.videos.end(),
+            [&observation](const auto& item) { return item.id == observation.video_id; });
+        const auto segment = video == project.videos.end()
+            ? std::vector<ProjectVideoSegment>::const_iterator{}
+            : std::find_if(video->segments.begin(), video->segments.end(),
+                [&observation](const auto& item) {
+                    return item.epoch == observation.epoch;
+                });
+        const bool valid_segment = video != project.videos.end() &&
+            segment != video->segments.end() &&
+            observation.first_frame >= segment->first_frame &&
+            observation.last_frame >= observation.first_frame &&
+            observation.last_frame - segment->first_frame < segment->frame_count;
+        const bool valid_source = observation.source == "Manual" ||
+            (observation.source.starts_with("Model:") &&
+             observation.source.size() > std::string_view("Model:").size());
+        if (observation.id.empty() || observation.id.size() > 256 ||
+            observation.source.size() > 256 ||
+            !visual_observation_ids.insert(observation.id).second ||
+            note == notes.end() || video == project.videos.end() ||
+            !valid_segment || !valid_source || observation.candidates.size() > 128) {
+            throw std::invalid_argument(
+                "Project visual fingering observation is invalid or references missing media.");
+        }
+        (void)visual_observation_state_name(observation.state);
+        std::set<std::pair<int, int>> candidates;
+        for (const auto& candidate : observation.candidates) {
+            if (candidate.string_number < 1 ||
+                static_cast<std::size_t>(candidate.string_number) >
+                    project.score.instrument.tuning.size() ||
+                candidate.fret < 0 || candidate.fret > 36 ||
+                (project.score.instrument.physical_fret_count &&
+                 candidate.fret + project.score.instrument.capo_fret >
+                    *project.score.instrument.physical_fret_count) ||
+                !candidates.emplace(candidate.string_number, candidate.fret).second ||
+                (candidate.raw_score &&
+                 (!std::isfinite(*candidate.raw_score) ||
+                  std::abs(*candidate.raw_score) > 1e9))) {
+                throw std::invalid_argument(
+                    "Project visual fingering candidate is invalid or duplicated.");
+            }
+        }
+        if (observation.calibration) {
+            validate_project_fretboard_calibration(*video, *observation.calibration);
+        }
     }
     std::size_t positions = 0;
     for (const auto& alternative : project.fingering_alternatives) {
@@ -2390,7 +3047,7 @@ void validate_project_document(const ProjectDocument& project) {
     std::unordered_set<std::string> export_formats;
     for (const auto& status : project.exports) {
         if ((status.format != "musicxml" && status.format != "tablature" &&
-             status.format != "midi") ||
+             status.format != "midi" && status.format != "json") ||
             !export_formats.insert(status.format).second ||
             status.path.empty() || !valid_project_path(status.path) ||
             status.score_revision == 0 ||
@@ -2401,11 +3058,12 @@ void validate_project_document(const ProjectDocument& project) {
     }
 }
 
-static std::string serialize_project_payload(const ProjectDocument& project) {
+static std::string serialize_project_payload(const ProjectDocument& project,
+                                             std::uint32_t serialized_version) {
     validate_project_document(project);
     std::ostringstream output;
     output << "{\"format\":\"transcriber-project\",\"project_schema_version\":"
-           << project.schema_version << ",\"id\":";
+           << serialized_version << ",\"id\":";
     json_string(output, project.id);
     output << ",\"title\":";
     json_string(output, project.title);
@@ -2458,8 +3116,12 @@ static std::string serialize_project_payload(const ProjectDocument& project) {
            << ",\"bounded_inference\":" << (project.analysis.bounded_inference ? "true" : "false")
            << ",\"fingering_alternatives\":" << project.analysis.fingering_alternatives
            << ",\"maximum_fret\":" << project.analysis.maximum_fret
-           << ",\"preferred_position\":" << project.analysis.preferred_position
-           << ",\"provider\":";
+           << ",\"preferred_position\":" << project.analysis.preferred_position;
+    if (serialized_version >= 6) {
+        output << ",\"visual_disagreement_cost\":";
+        json_number(output, project.analysis.visual_disagreement_cost);
+    }
+    output << ",\"provider\":";
     json_string(output, project.analysis.provider);
     output << ",\"model_version\":";
     json_string(output, project.analysis.model_version);
@@ -2492,7 +3154,9 @@ static std::string serialize_project_payload(const ProjectDocument& project) {
         const auto& item = project.fingering_alternatives[index];
         output << "{\"cost\":"; json_number(output, item.cost);
         output << ",\"cost_components\":[";
-        for (std::size_t c = 0; c < item.cost_components.size(); ++c) {
+        const auto component_count = serialized_version >= 6
+            ? item.cost_components.size() : item.cost_components.size() - 1;
+        for (std::size_t c = 0; c < component_count; ++c) {
             if (c) output << ',';
             json_number(output, item.cost_components[c]);
         }
@@ -2506,23 +3170,139 @@ static std::string serialize_project_payload(const ProjectDocument& project) {
         output << "]}";
     }
     output << "],\"fingering_alternatives_truncated\":"
-           << (project.fingering_alternatives_truncated ? "true" : "false")
-           << ",\"score\":" << serialize_score_document(project.score) << '}';
+           << (project.fingering_alternatives_truncated ? "true" : "false");
+    if (serialized_version >= 3) {
+        output << ",\"videos\":[";
+        for (std::size_t i = 0; i < project.videos.size(); ++i) {
+            if (i) output << ',';
+            const auto& video = project.videos[i];
+            output << "{\"id\":";
+            json_string(output, video.id);
+            output << ",\"policy\":";
+            json_string(output, video_policy_name(video.policy));
+            output << ",\"reference_path\":";
+            json_string(output, video.reference_path);
+            output << ",\"relative_to_project\":"
+                   << (video.relative_to_project ? "true" : "false")
+                   << ",\"container\":";
+            json_string(output, video.container);
+            output << ",\"codec\":";
+            json_string(output, video.codec);
+            output << ",\"width\":" << video.width
+                   << ",\"height\":" << video.height
+                   << ",\"nominal_fps\":";
+            json_number(output, video.nominal_fps);
+            output << ",\"frame_count\":" << video.frame_count
+                   << ",\"duration_seconds\":";
+            json_number(output, video.duration_seconds);
+            output << ",\"file_size_bytes\":" << video.file_size_bytes
+                   << ",\"modified_time_milliseconds\":"
+                   << video.modified_time_milliseconds
+                   << ",\"segments\":[";
+            for (std::size_t s = 0; s < video.segments.size(); ++s) {
+                if (s) output << ',';
+                const auto& segment = video.segments[s];
+                output << "{\"stream_id\":";
+                json_string(output, segment.stream_id);
+                output << ",\"epoch\":" << segment.epoch
+                       << ",\"first_frame\":" << segment.first_frame
+                       << ",\"frame_count\":" << segment.frame_count
+                       << ",\"first_presentation_ns\":"
+                       << segment.first_presentation_time.count()
+                       << ",\"last_presentation_ns\":"
+                       << segment.last_presentation_time.count()
+                       << ",\"clock_mapping\":";
+                write_project_clock_mapping(output, segment.clock_mapping);
+                if (serialized_version >= 4) {
+                    output << ",\"calibration\":";
+                    if (segment.calibration) {
+                        const auto& calibration = *segment.calibration;
+                        output << "{\"audio_sample_rate\":" << calibration.audio_sample_rate
+                               << ",\"drift_estimated\":"
+                               << (calibration.drift_estimated ? "true" : "false")
+                               << ",\"audio_onset_uncertainty_seconds\":";
+                        json_number(output, calibration.audio_onset_uncertainty_seconds);
+                        output << ",\"events\":[";
+                        for (std::size_t e = 0; e < calibration.events.size(); ++e) {
+                            if (e) output << ',';
+                            const auto& event = calibration.events[e];
+                            output << "{\"audio_frame\":" << event.audio_frame
+                                   << ",\"video_frame\":" << event.video_frame
+                                   << ",\"video_presentation_ns\":"
+                                   << event.video_presentation_time.count()
+                                   << ",\"residual_seconds\":";
+                            json_number(output, event.residual_seconds);
+                            output << '}';
+                        }
+                        output << "]}";
+                    } else {
+                        output << "null";
+                    }
+                    output << ",\"manual_adjustment_prior\":";
+                    if (segment.manual_adjustment_prior)
+                        write_project_clock_mapping(output, *segment.manual_adjustment_prior);
+                    else
+                        output << "null";
+                }
+                output << '}';
+            }
+            output << "],\"gaps\":[";
+            for (std::size_t g = 0; g < video.gaps.size(); ++g) {
+                if (g) output << ',';
+                const auto& gap = video.gaps[g];
+                output << "{\"epoch\":" << gap.epoch
+                       << ",\"frame_index\":" << gap.frame_index
+                       << ",\"kind\":";
+                json_string(output, video_gap_kind_name(gap.kind));
+                output << '}';
+            }
+            output << "],\"camera_description\":";
+            if (video.camera_description)
+                json_string(output, *video.camera_description);
+            else
+                output << "null";
+            if (serialized_version >= 5) {
+                output << ",\"fretboard_calibration\":";
+                if (video.fretboard_calibration) {
+                    write_project_fretboard_calibration(
+                        output, *video.fretboard_calibration);
+                } else {
+                    output << "null";
+                }
+            }
+            output << '}';
+        }
+        output << ']';
+    }
+    if (serialized_version >= 6) {
+        output << ",\"visual_fingering_observations\":[";
+        for (std::size_t index = 0;
+             index < project.visual_fingering_observations.size(); ++index) {
+            if (index) output << ',';
+            write_visual_fingering_observation(
+                output, project.visual_fingering_observations[index]);
+        }
+        output << ']';
+    }
+    output << ",\"score\":" << serialize_score_document(project.score) << '}';
     if (!output) throw std::runtime_error("Failed to serialize project document.");
     return output.str();
 }
 
 std::string serialize_project_document(const ProjectDocument& project) {
-    auto payload = serialize_project_payload(project);
+    auto payload = serialize_project_payload(project, project_schema_version);
     const auto checksum = project_checksum(payload);
     payload.pop_back();
-    payload += ",\"integrity\":{\"algorithm\":\"crc32-canonical-v2\",\"value\":\"" + checksum + "\"}}";
+    payload += ",\"integrity\":{\"algorithm\":\"crc32-canonical-v6\",\"value\":\"" + checksum + "\"}}";
     if (payload.size() > maximum_project_bytes)
         throw std::length_error("Project exceeds the 64 MiB save/load limit.");
     return payload;
 }
 
 ProjectDocument deserialize_project_document(std::string_view json) {
+    if (json.size() > maximum_project_bytes) {
+        throw std::length_error("Project exceeds the 64 MiB save/load limit.");
+    }
     const auto parsed = JsonParser(json).parse();
     const auto& fields = object(parsed, "project");
     const auto* format = optional_field(fields, "format");
@@ -2695,6 +3475,11 @@ ProjectDocument deserialize_project_document(std::string_view json) {
             project.analysis.fingering_alternatives = uint32_value(field(analysis_fields, "fingering_alternatives"), "fingering_alternatives");
             project.analysis.maximum_fret = int_value(field(analysis_fields, "maximum_fret"), "maximum_fret");
             project.analysis.preferred_position = int_value(field(analysis_fields, "preferred_position"), "preferred_position");
+            if (schema_version >= 6) {
+                project.analysis.visual_disagreement_cost = number(
+                    field(analysis_fields, "visual_disagreement_cost"),
+                    "visual_disagreement_cost");
+            }
             project.analysis.provider = string(field(analysis_fields, "provider"), "provider");
             project.analysis.model_version = string(field(analysis_fields, "model_version"), "model_version");
             for (const auto& entry : array(field(fields, "annotations"), "annotations")) {
@@ -2708,8 +3493,11 @@ ProjectDocument deserialize_project_document(std::string_view json) {
                 ProjectFingeringAlternative alternative;
                 alternative.cost = number(field(item, "cost"), "cost");
                 const auto& components = array(field(item, "cost_components"), "cost_components");
-                if (components.size() != alternative.cost_components.size())
-                    throw std::invalid_argument("Expected nine fingering cost components.");
+                const auto expected_components = schema_version >= 6
+                    ? alternative.cost_components.size()
+                    : alternative.cost_components.size() - 1;
+                if (components.size() != expected_components)
+                    throw std::invalid_argument("Fingering cost component count does not match the project schema.");
                 for (std::size_t c = 0; c < components.size(); ++c)
                     alternative.cost_components[c] = number(components[c], "cost component");
                 for (const auto& value : array(field(item, "positions"), "positions")) {
@@ -2719,6 +3507,20 @@ ProjectDocument deserialize_project_document(std::string_view json) {
                         int_value(field(position, "fret"), "position fret")});
                 }
                 project.fingering_alternatives.push_back(std::move(alternative));
+            }
+        }
+        if (schema_version >= 3) {
+            for (const auto& entry : array(field(fields, "videos"), "videos")) {
+                project.videos.push_back(read_project_video(
+                    entry, static_cast<std::uint32_t>(schema_version)));
+            }
+        }
+        if (schema_version >= 6) {
+            for (const auto& entry : array(
+                     field(fields, "visual_fingering_observations"),
+                     "visual_fingering_observations")) {
+                project.visual_fingering_observations.push_back(
+                    read_visual_fingering_observation(entry));
             }
         }
 
@@ -2753,8 +3555,15 @@ ProjectDocument deserialize_project_document(std::string_view json) {
     validate_project_document(project);
     if (schema_version >= 2) {
         const auto& integrity = object(field(fields, "integrity"), "integrity");
-        if (string(field(integrity, "algorithm"), "integrity algorithm") != "crc32-canonical-v2" ||
-            string(field(integrity, "value"), "integrity value") != project_checksum(serialize_project_payload(project))) {
+        const auto expected_version = static_cast<std::uint32_t>(schema_version);
+        const auto expected_algorithm = schema_version >= 6
+            ? "crc32-canonical-v6" : schema_version == 5
+            ? "crc32-canonical-v5" : schema_version == 4
+            ? "crc32-canonical-v4" : schema_version == 3
+                ? "crc32-canonical-v3" : "crc32-canonical-v2";
+        if (string(field(integrity, "algorithm"), "integrity algorithm") != expected_algorithm ||
+            string(field(integrity, "value"), "integrity value") !=
+                project_checksum(serialize_project_payload(project, expected_version))) {
             throw std::invalid_argument("Project integrity check failed. Open a recovery copy or restore a known-good project.");
         }
     }

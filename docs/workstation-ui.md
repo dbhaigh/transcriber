@@ -44,7 +44,9 @@ explicitly copies the recording beside a newly chosen project file; move both
 files together. Ordinary saves keep external recordings external. **Score copy**
 omits the recording. **Locate audio** repairs a missing reference without
 replacing notes or starting transcription; Save afterwards to retain the new
-reference. WAV relocation rejects incompatible rate/frame/channel metadata.
+reference. Saved export paths, including accepted-score JSON, are restored when
+reopening a project. WAV relocation rejects incompatible rate/frame/channel
+metadata.
 
 Write session annotations in **Summary → Project notes**. Reopening restores
 accepted edits, tab assignments and revision audit records, but starts a new
@@ -66,11 +68,25 @@ intact; recovery remains an explicit choice.
   Stop drains queued audio and finalizes open notes. Cancel instead discards the
   capture and restores the previously accepted score without claiming any notes
   were finalized.
+- Camera setup enumerates Media Foundation cameras and supported formats. The
+  optional **Record video with take** and **Require video** switches control
+  whether the ASIO take records an MP4 and whether camera startup is mandatory.
+  Camera, format, destination, and switch preferences survive **New**. The
+  **Camera preview** tab is independent of take recording; it uses read-only
+  WebView2 shared buffers when available, otherwise discloses a reduced JPEG
+  preview limited to 2 fps. Preview skips and recording drops are reported
+  separately, alongside measured video FPS, segment count, encoder state, and
+  synchronization provenance.
+  Camera, calibrated synchronization, failure recovery and long-take behavior
+  require manual hardware acceptance; the Windows video CI lane uses fake
+  sources only. The optional visual-analysis API is not currently started by
+  the workstation, and the health-strip message receiver does not imply a
+  live model is configured.
 - The analysis worker only posts a lightweight event-ready notification. The
   WebView2/UI thread polls and applies event batches to the live document,
   resynchronizing from a coherent note snapshot if the bounded event queue
   overflows. It coalesces note upserts, retractions, finalizations, gaps, and a
-  metrics/status snapshot into protocol-version 1 updates at a 17 ms tick
+  metrics/status snapshot into protocol-version 3 updates at a 17 ms tick
   (under 60 Hz).
   Stable note IDs carry monotonically increasing revisions; the UI ignores
   duplicate or stale revisions. The bounded event-detail list reports when
@@ -108,7 +124,22 @@ intact; recovery remains an explicit choice.
   is exported.
 - The central work surface provides separate **Waveform**, **Spectrogram**,
   **Note timeline**, **Standard notation**, and **Guitar tablature** tabs. The
-  note timeline is selected initially. Audio previews and score views share a
+  **Camera preview** and **Take video** tabs are also available. The note
+  timeline is selected initially. **Take video** reviews only video saved in
+  the open project, seeks to a selected note's onset, and follows the existing
+  audio/score playback cursor. It reports approximate arrival-time sync versus
+  calibrated sync, seek uncertainty, and explicit no-video gaps. Frame stepping
+  and video-only slow motion do not move the score/audio cursor. A missing
+  video offers **Locate video** and does not disable the rest of the project.
+  The calibration panel pairs detected original-audio taps with visible frames,
+  previews a fit before explicit acceptance, and offers an undoable millisecond
+  clock nudge. Save the project to keep changes; see
+  [video calibration](video.md#calibrating-a-take) for the procedure and limits.
+  The fretboard geometry tool marks four corners on a paused reference frame and
+  overlays an editable perspective guide. Its saved calibration is frame-scoped:
+  it does not track a moving guitar or classify played notes. See
+  [fretboard geometry calibration](video.md#calibrating-fretboard-geometry).
+  Audio previews and score views share a
   time viewport; notation page zoom is available on the two score tabs. When
   the optional Verovio renderer is available, accepted MusicXML is rendered as
   synchronized notation and tablature. See

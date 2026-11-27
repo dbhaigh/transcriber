@@ -300,7 +300,7 @@ TEST_CASE("quiet valid notes are not discarded by another note's global peak",
 TEST_CASE("onset evidence preserves legacy timing and exposes independent flux and HFC",
           "[decoding]") {
     auto audio = tone(22050);
-    std::fill(audio.samples.begin(), audio.samples.begin() + 5000, 0);
+    std::fill(audio.samples.begin(), audio.samples.begin() + 5000, 0.0F);
     const auto evidence = transcribe::detect_onset_evidence(audio);
     const auto legacy = transcribe::detect_onsets(audio);
     REQUIRE(evidence.size() == legacy.size());
@@ -319,9 +319,9 @@ TEST_CASE("onset evidence preserves legacy timing and exposes independent flux a
 TEST_CASE("temporal audio refinement splits repeats rejects silence and retains short evidence",
           "[decoding]") {
     auto audio = tone(48000);
-    std::fill(audio.samples.begin(), audio.samples.begin() + 4800, 0);
-    std::fill(audio.samples.begin() + 14400, audio.samples.begin() + 19200, 0);
-    std::fill(audio.samples.begin() + 33600, audio.samples.end(), 0);
+    std::fill(audio.samples.begin(), audio.samples.begin() + 4800, 0.0F);
+    std::fill(audio.samples.begin() + 14400, audio.samples.begin() + 19200, 0.0F);
+    std::fill(audio.samples.begin() + 33600, audio.samples.end(), 0.0F);
     auto f = track();
     f.frames.clear();
     for (int i = 0; i < 80; ++i) f.frames.push_back({69, i * .01, .9, .9});
@@ -332,7 +332,7 @@ TEST_CASE("temporal audio refinement splits repeats rejects silence and retains 
     REQUIRE(std::abs(result.events[0].offset_seconds - .3) < .006);
     REQUIRE(std::abs(result.events[1].onset_seconds - .4) < .006);
     REQUIRE(std::abs(result.events[1].offset_seconds - .7) < .006);
-    std::fill(audio.samples.begin(), audio.samples.end(), 0);
+    std::fill(audio.samples.begin(), audio.samples.end(), 0.0F);
     const auto silent = decode(audio, {f});
     REQUIRE(silent.events.empty());
     REQUIRE_FALSE(silent.rejected_events.empty());
@@ -531,7 +531,7 @@ TEST_CASE("canonical evidence validates provenance raw shapes and short event co
 
 TEST_CASE("octave correction respects observed attacks", "[decoding]") {
     auto audio = tone(11025);
-    std::fill(audio.samples.begin(), audio.samples.begin() + 3000, 0);
+    std::fill(audio.samples.begin(), audio.samples.begin() + 3000, 0.0F);
     const auto onsets = transcribe::detect_onsets(audio);
     REQUIRE_FALSE(onsets.empty());
     const double onset = onsets.front() + 512.0 / audio.sample_rate;

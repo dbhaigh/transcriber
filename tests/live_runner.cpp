@@ -286,8 +286,9 @@ void write_bridge_message(std::ostream& output, const bridge::Message& message,
            << ",\"target_provisional_seconds\":" << metrics.target_provisional_seconds
            << ",\"target_stabilized_seconds\":" << metrics.target_stabilized_seconds
            << ",\"provisional_target_misses\":" << metrics.provisional_target_misses
-           << ",\"stabilized_target_misses\":" << metrics.stabilized_target_misses << '}'
-           << ",\"status\":{\"state\":"
+           << ",\"stabilized_target_misses\":" << metrics.stabilized_target_misses
+           << ",\"video\":null}"
+           << ",\"video\":null,\"status\":{\"state\":"
            << json_string(std::string(bridge::capture_state_name(message.state)))
            << ",\"message\":" << json_string(message.status) << '}'
            << ",\"recording_seconds\":" << recording_seconds

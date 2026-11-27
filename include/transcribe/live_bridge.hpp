@@ -5,13 +5,15 @@
 #include <array>
 #include <cstdint>
 #include <map>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace transcribe::live::bridge {
 
-inline constexpr std::uint32_t protocol_version = 1;
+inline constexpr std::uint32_t control_protocol_version = 1;
+inline constexpr std::uint32_t protocol_version = 3;
 
 enum class CaptureState {
     Idle,
@@ -32,6 +34,8 @@ struct Gap {
     std::string message;
 };
 
+using VideoHealth = LiveVideoMetrics;
+
 struct Message {
     std::uint32_t version{protocol_version};
     std::uint64_t sequence{};
@@ -43,6 +47,7 @@ struct Message {
     std::vector<LiveEvent> events;
     std::uint64_t coalesced_events_dropped{};
     LiveMetrics metrics;
+    std::optional<VideoHealth> video;
     CaptureState state{CaptureState::Idle};
     std::string status;
 };

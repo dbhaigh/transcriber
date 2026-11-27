@@ -8,6 +8,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -22,6 +23,20 @@
 
 namespace {
 using Clock = std::chrono::steady_clock;
+
+std::optional<std::string> environment_value(const char* name) {
+#ifdef _MSC_VER
+    char* value = nullptr;
+    std::size_t length = 0;
+    if (_dupenv_s(&value, &length, name) != 0 || !value) return std::nullopt;
+    std::string result(value);
+    std::free(value);
+    return result;
+#else
+    if (const char* value = std::getenv(name)) return std::string(value);
+    return std::nullopt;
+#endif
+}
 
 double cpu_seconds() {
 #ifdef _WIN32
@@ -100,8 +115,8 @@ int main(int argc, char** argv) {
         transcribe::AudioBuffer audio;
         const auto startup = Clock::now();
         int warmups = 0;
-        if (const char* value = std::getenv("TRANSCRIBE_PERFORMANCE_WARMUPS")) {
-            const std::string text(value);
+        if (const auto value = environment_value("TRANSCRIBE_PERFORMANCE_WARMUPS")) {
+            const std::string& text = *value;
             warmups = std::stoi(text, &consumed);
             if (consumed != text.size() || warmups < 0 || warmups > 100) {
                 throw std::invalid_argument("TRANSCRIBE_PERFORMANCE_WARMUPS must be 0-100");

@@ -81,6 +81,17 @@ def main():
         "follow-live",
         "jump-live",
         "input-device-label",
+        "camera-device",
+        "camera-format",
+        "video-enabled",
+        "require-video",
+        "video-path",
+        "video-path-browse",
+        "camera-setup-status",
+        "camera-preview-toggle",
+        "camera-preview-canvas",
+        "camera-preview-status",
+        "camera-preview-transport",
         "input-level-meter",
         "clipping-warning",
         "status-capture",
@@ -97,7 +108,14 @@ def main():
         "health-provisional-target",
         "health-stabilized-target",
         "health-overload",
+        "health-take-loss",
         "health-input-gap",
+        "health-video-fps",
+        "health-video-preview-skips",
+        "health-video-recording-drops",
+        "health-video-segments",
+        "health-video-encoder",
+        "health-video-sync",
         "live-hop-ms",
         "json-path",
         "model-status",
@@ -124,11 +142,24 @@ def main():
         "view-tab-note-timeline",
         "view-tab-standard-notation",
         "view-tab-guitar-tablature",
+        "view-tab-video-review",
         "view-waveform",
         "view-spectrogram",
         "view-note-timeline",
         "view-standard-notation",
         "view-guitar-tablature",
+        "view-tab-camera-preview",
+        "view-camera-preview",
+        "view-video-review",
+        "video-review-source",
+        "video-review-player",
+        "video-review-empty",
+        "video-review-status",
+        "video-review-relink",
+        "video-frame-back",
+        "video-frame-forward",
+        "video-review-rate",
+        "video-slow-motion",
         "note-legend",
         "score-zoom-controls",
         "fingering-alternatives",
@@ -168,6 +199,7 @@ def main():
         ui_directory / "notation-worker.js",
         ui_directory / "timeline.js",
         ui_directory / "display-tabs.js",
+        ui_directory / "video-review.js",
     ]
     for source in javascript:
         text = source.read_text(encoding="utf-8")
@@ -178,7 +210,11 @@ def main():
     workspace = javascript[0].read_text(encoding="utf-8")
     app = javascript[1].read_text(encoding="utf-8")
     editor = javascript[2].read_text(encoding="utf-8")
+    video_review = (ui_directory / "video-review.js").read_text(encoding="utf-8")
     webview_backend = (ui_directory.parent / "src" / "gui_webview.cpp").read_text(encoding="utf-8")
+    live_capture_backend = (
+        ui_directory.parent / "src" / "live_capture_controller.cpp"
+    ).read_text(encoding="utf-8")
     for control in ("quantization-mode", "quantization-strength", "rhythm-evidence"):
         require(control in parser.ids, f"Missing rhythm interpretation control: {control}")
     require('quantization: $("quantization-mode").value' in app and
@@ -203,6 +239,16 @@ def main():
             "Tablature edits must not change a note's sounding pitch")
     require("transcribe:accepted-score" in app and "musicxml" in app,
             "Accepted score MusicXML is not connected to the renderer")
+    require("project_video_asset_index" in webview_backend and
+            "parse_project_video_range" in webview_backend and
+            "AddWebResourceRequestedFilter" in webview_backend and
+            "WebResourceRequested" in webview_backend,
+            "Project video delivery is not restricted to the registered resource route")
+    require("Approximate synchronization (arrival-time estimate)" in video_review and
+            "No video at this time" in video_review and
+            "transcribe:score-selection" in video_review and
+            "transcribe:playback-time" in video_review,
+            "Video review must map the score/audio cursor and report uncertainty and gaps")
     require("json: inputs.json.value" in app and
             'json: $("json-path").value' in editor and
             "serialize_score_document(result.score)" in webview_backend,
@@ -276,10 +322,10 @@ def main():
             "calibrated_confidence\\\":null" in webview_backend and
             "Calibrated correctness estimate" in editor,
             "Uncalibrated legacy detector scores are displayed as correctness probabilities")
-    require("source_event_ids" in webview_backend and
+    require("source_event_ids" in live_capture_backend and
             'note.source_event_ids?.includes(selectedId)' in editor and
             'note.id = source_id' not in webview_backend and
-            'fingerings.find(live_id)' in webview_backend,
+            'fingerings.find(live_id)' in live_capture_backend,
             "Live score notes must keep distinct canonical IDs and retain source-event identity")
     require("setBusy(busy, preserveScore = false, liveCapture = false, cancellable = false)" in app and
             "captureActive = Boolean(busy && liveCapture)" in app,
@@ -298,15 +344,17 @@ def main():
             "post_coalesced(state, message_progress" in webview_backend and
             "state.pending_audio_preview" in webview_backend,
             "Transcription updates lack stale-job protection or bounded preview queues")
-    require("metrics.overloaded" in app and "OVERLOAD:" in app and
+    require("metrics.overloaded" in app and "OVERLOAD NOW:" in app and
+            "metrics.loss_observed" in app and "degraded_reasons" in app and
             "function liveLatencyText(summary)" in app and
             '"unmeasured"' in app and "target_provisional_seconds" in app and
             "target_stabilized_seconds" in app and
             "health-input-gap" in app and "health-overload" in app and
+            "health-take-loss" in app and
             "not physical end-to-end latency" in app and
             'live_hop_ms: $("live-hop-ms").value' in app and
             "request.live_hop_ms = parse_number" in webview_backend and
-            "The live hop interval is too large for this model's analysis window." in webview_backend and
+            "The live hop interval is too large for this model's analysis window." in live_capture_backend and
             'message.type === "live-event-batch"' in app and
             "message.sequence <= lastLiveSequence" in app and
             "Number(item.revision)" in app and

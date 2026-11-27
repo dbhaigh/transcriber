@@ -14,6 +14,7 @@ import tempfile
 import time
 import urllib.request
 from urllib.parse import urlsplit
+import wave
 import xml.etree.ElementTree as ET
 
 
@@ -34,6 +35,7 @@ class DevTools:
             raise ValueError("Test debugging must remain local")
         self.connection = socket.create_connection((target.hostname, target.port), timeout=30)
         self.sequence = 0
+        self.events = []
         key = base64.b64encode(os.urandom(16)).decode()
         self.connection.sendall((
             f"GET {target.path} HTTP/1.1\r\nHost: {target.hostname}:{target.port}\r\n"
@@ -67,10 +69,9 @@ class DevTools:
         self.connection.sendall(header + mask + bytes(
             value ^ mask[index % 4] for index, value in enumerate(payload)))
 
-    def evaluate(self, expression):
+    def command(self, method, params):
         self.sequence += 1
-        self.send(json.dumps(dict(id=self.sequence, method="Runtime.evaluate", params=dict(
-            expression=expression, awaitPromise=True, returnByValue=True))).encode())
+        self.send(json.dumps(dict(id=self.sequence, method=method, params=params)).encode())
         message = bytearray()
         while True:
             first, second = self.read(2)
@@ -95,10 +96,19 @@ class DevTools:
             response = json.loads(message)
             message.clear()
             if response.get("id") != self.sequence:
+                if "method" in response:
+                    self.events.append(response)
                 continue
-            if "error" in response or response.get("result", {}).get("exceptionDetails"):
+            if "error" in response:
                 raise AssertionError(response)
-            return response["result"]["result"].get("value")
+            return response["result"]
+
+    def evaluate(self, expression):
+        result = self.command("Runtime.evaluate", dict(
+            expression=expression, awaitPromise=True, returnByValue=True))
+        if result.get("exceptionDetails"):
+            raise AssertionError(result)
+        return result["result"].get("value")
 
     def close(self):
         self.connection.close()
@@ -109,6 +119,8 @@ def exports(directory):
     assert xml.findall(".//note/pitch"), "Export lacks pitched score notes"
     assert (directory / "transcription.mid").read_bytes().startswith(b"MThd")
     assert len((directory / "transcription.txt").read_text(encoding="utf-8")) > 20
+    score = json.loads((directory / "transcription.score.json").read_text(encoding="utf-8"))
+    assert score["schema_version"] == 1 and score["notes"], "Score JSON export lacks notes"
 
 
 def webview(executable, audio, directory):
@@ -137,8 +149,25 @@ def webview(executable, audio, directory):
           const guide = document.getElementById('journey-guide');
           return !guide.hidden && !document.getElementById('instrument-prior').closest('details');
         })()"""), "Actual host did not expose first-run setup"
+        connection.evaluate("""(() => {
+          window.__controlProbe = null;
+          window.chrome.webview.addEventListener('message', event => {
+            const message = event.data || {};
+            if ((message.type === 'live-status' && message.status === 'No live capture is active') ||
+                message.type === 'error') window.__controlProbe = message;
+          });
+          window.chrome.webview.postMessage('stop-capture|version=1');
+        })()""")
+        probe = until(lambda: connection.evaluate("window.__controlProbe"))
+        assert probe.get("type") == "live-status" and probe.get("version") == 1, \
+            f"Native capture control/status protocol mismatch: {probe!r}"
+        assert connection.evaluate(
+            "document.getElementById('status-text').textContent === 'No live capture is active'"), \
+            "The workstation did not accept the native live-status message"
+        json_output = directory / "transcription.score.json"
         values = {"input-path": str(audio), "model-path": "", "musicxml-path": str(directory / "transcription.musicxml"),
-                  "tab-path": str(directory / "transcription.txt"), "midi-path": str(directory / "transcription.mid")}
+                  "tab-path": str(directory / "transcription.txt"), "midi-path": str(directory / "transcription.mid"),
+                  "json-path": str(json_output)}
         connection.evaluate(f"""(() => {{
           for (const [id, value] of Object.entries({json.dumps(values)}))
             document.getElementById(id).value = value;
@@ -160,13 +189,18 @@ def webview(executable, audio, directory):
               if (/failed|unavailable/i.test(status)) throw Error(status);
               return document.querySelectorAll('.engraving-page').length > 0;
             })()"""))
-            connection.evaluate("document.getElementById('engraving-host').scrollIntoView({block:'center'})")
+            connection.evaluate("""(() => {
+              document.getElementById('view-tab-standard-notation').click();
+              document.getElementById('engraving-host').scrollIntoView({block:'center'});
+            })()""")
             until(lambda: connection.evaluate(
                 "document.querySelectorAll('.engraving-page svg').length > 0"))
-        assert connection.evaluate("""(() => {
-          return document.getElementById('activity-panel').dataset.state === 'completed' &&
-            document.getElementById('spectrogram').getAttribute('aria-label').includes('Hz');
-        })()"""), "Actual engine did not publish completed state/frequency metadata"
+        connection.evaluate("document.getElementById('view-tab-spectrogram').click()")
+        until(lambda: connection.evaluate(
+            "document.getElementById('spectrogram').getAttribute('aria-label').includes('Hz')"))
+        assert connection.evaluate(
+            "document.getElementById('activity-panel').dataset.state === 'completed'"), \
+            "Actual engine did not publish completed state"
         assert connection.evaluate("""(() => {
           document.querySelector('.note-row').click();
           document.getElementById('edit-pitch').value = '70';
@@ -188,6 +222,9 @@ def webview(executable, audio, directory):
         xml = ET.parse(directory / "transcription.musicxml")
         assert any(pitch.findtext("step") == "A" and pitch.findtext("alter") == "1"
                    for pitch in xml.findall(".//pitch")), "Actual C++ export did not retain edited A#"
+        edited_score = json.loads(json_output.read_text(encoding="utf-8"))
+        assert any(note["sounding_midi_pitch"] == 70 for note in edited_score["notes"]), \
+            "Actual JSON export did not retain edited pitch"
         project = directory / "reviewed.transcribe.json"
         connection.evaluate("""(() => {
           document.getElementById('project-annotation').value = 'Reviewed guitar phrase.';
@@ -199,6 +236,15 @@ def webview(executable, audio, directory):
           {{detail:{{path:{json.dumps(str(project))},scoreOnly:false}}}}))""")
         until(lambda: project.is_file() and connection.evaluate(
             "document.getElementById('save-state').textContent === 'No unsaved edits'"))
+        saved = json.loads(project.read_text(encoding="utf-8"))
+        json_export = next(item for item in saved["exports"] if item["format"] == "json")
+        assert json_export["path"] == str(json_output), \
+            f"Saved project changed the JSON export path: {json_export['path']!r}"
+        assert json_export["success"], f"Saved JSON export was not successful: {json_export!r}"
+        assert json_export["score_revision"] == edited_score["revision"] and \
+            json_export["score_revision"] <= saved["score"]["revision"], \
+            f"Saved JSON export has an incorrect score revision: {json_export!r}"
+        connection.evaluate("document.getElementById('json-path').value = 'previous.score.json'")
         connection.evaluate(f"""window.chrome.webview.postMessage('open-project|' +
           new URLSearchParams({{path:{json.dumps(str(project))}}}).toString())""")
         until(lambda: connection.evaluate(
@@ -210,6 +256,9 @@ def webview(executable, audio, directory):
             document.getElementById('quantization-mode').value === 'evidence' &&
             document.getElementById('quantization-strength').value === '0.35';
         })()"""), "Saved/reopened actual project lost edited pitch"
+        assert connection.evaluate(
+            f"document.getElementById('json-path').value === {json.dumps(str(json_output))}"), \
+            "Saved/reopened actual project lost the JSON export path"
         portable_directory = directory / "portable"
         portable_directory.mkdir()
         portable = portable_directory / "owned.transcriber"
@@ -218,7 +267,7 @@ def webview(executable, audio, directory):
         until(lambda: portable.is_file() and connection.evaluate(
             "document.getElementById('save-state').textContent === 'No unsaved edits'"))
         owned = json.loads(portable.read_text(encoding="utf-8"))
-        assert owned["project_schema_version"] == 2
+        assert owned["project_schema_version"] == 6
         assert owned["audio"]["policy"] == "project-copy"
         asset_name = owned["audio"]["reference_path"]
         assert (portable_directory / asset_name).read_bytes() == audio.read_bytes()
@@ -261,10 +310,17 @@ def webview(executable, audio, directory):
         assert connection.evaluate(
             "document.getElementById('result-message').textContent.includes('integrity check failed')"), \
             "Real host did not surface project corruption"
-        connection.evaluate("""(() => {
+        cancellation_audio = directory / "cancellation.wav"
+        with wave.open(str(audio), "rb") as source, wave.open(str(cancellation_audio), "wb") as target:
+            target.setparams(source.getparams())
+            frames = source.readframes(source.getnframes())
+            for _ in range(60):
+                target.writeframesraw(frames)
+        connection.evaluate(f"""(() => {{
+          document.getElementById('input-path').value = {json.dumps(str(cancellation_audio))};
           document.getElementById('transcribe-button').click();
           document.getElementById('cancel-button').click();
-        })()""")
+        }})()""")
         until(lambda: connection.evaluate(
             "document.getElementById('activity-panel').dataset.state === 'canceled'"))
         assert connection.evaluate("""(() => {
@@ -280,7 +336,7 @@ def webview(executable, audio, directory):
             "document.getElementById('activity-panel').dataset.state === 'error'"))
         assert connection.evaluate(
             "!document.getElementById('transcribe-button').disabled"), "Actual decoder error left workstation locked"
-        print("Actual WebView2/C++ journey: setup, engine, edits/undo, export, v2 save/reopen, annotations/settings, explicit audio copy, missing-audio relocation, corruption rejection, cancellation and decoder errors passed")
+        print("Actual WebView2/C++ journey: setup, engine, edits/undo, export, v4 save/reopen, annotations/settings, explicit audio copy, missing-audio relocation, corruption rejection, cancellation and decoder errors passed")
     except Exception:
         if connection:
             print("Actual-host failure state:", connection.evaluate("""({

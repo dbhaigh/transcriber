@@ -33,7 +33,7 @@ struct StreamFixture {
                 file.put(static_cast<char>((value >> (i * 8)) & 255));
         };
         file.write("RIFF", 4);
-        integer(36 + frames * 4, 4);
+        integer(static_cast<std::uint32_t>(36 + frames * 4), 4);
         file.write("WAVEfmt ", 8);
         integer(16, 4);
         integer(3, 2);
@@ -43,7 +43,7 @@ struct StreamFixture {
         integer(4, 2);
         integer(32, 2);
         file.write("data", 4);
-        integer(frames * 4, 4);
+        integer(static_cast<std::uint32_t>(frames * 4), 4);
         for (std::size_t i = 0; i < frames; ++i) {
             const float value =
                 positions ? static_cast<float>(i) / 1000000

@@ -13,7 +13,7 @@ import xml.etree.ElementTree as ElementTree
 from evaluate import write_json
 
 
-MANUAL_CHECKS = (
+LEGACY_MANUAL_CHECKS = (
     "live_input_and_recording",
     "real_time_notation",
     "tablature_synchronization",
@@ -21,6 +21,19 @@ MANUAL_CHECKS = (
     "playback_cursor_synchronization",
     "export_round_trip",
 )
+VIDEO_MANUAL_CHECKS = (
+    "video_camera_selection_preview",
+    "video_synchronized_asio_take",
+    "video_start_end_av_offset",
+    "video_disconnect_during_take",
+    "video_disk_or_encoder_failure",
+    "video_save_reopen_relink",
+    "video_seek_from_note",
+    "video_fretboard_calibration_overlay",
+    "video_manual_fingering_observation",
+    "video_long_take_measurements",
+)
+MANUAL_CHECKS = LEGACY_MANUAL_CHECKS + VIDEO_MANUAL_CHECKS
 METRIC_NAMES = ("frame", "onset_pitch", "note_event")
 
 
@@ -218,29 +231,47 @@ def test_evidence(path: Path | None) -> dict:
 
 def manual_evidence(path: Path | None) -> tuple[dict, list[str]]:
     if path is None:
-        return {"status": "pending", "checks": {}}, [
-            "Manual acceptance of live notation, tablature synchronization, editing, playback, and export is pending."
+        checks = {name: {"status": "not_run"} for name in MANUAL_CHECKS}
+        pending = list(MANUAL_CHECKS)
+        return {
+            "status": "pending",
+            "source_schema_version": None,
+            "checks": checks,
+            "failures": [],
+            "pending": pending,
+        }, [
+            "Manual acceptance is pending, including video checks: " +
+            ", ".join(VIDEO_MANUAL_CHECKS) + "."
         ]
     data = _read_json(path)
-    if data.get("schema_version") != 1 or not isinstance(data.get("checks"), dict):
-        raise ValueError("Manual acceptance file must use schema_version 1 and a checks object")
-    missing = sorted(set(MANUAL_CHECKS) - set(data["checks"]))
-    extra = sorted(set(data["checks"]) - set(MANUAL_CHECKS))
+    schema_version = data.get("schema_version")
+    if (type(schema_version) is not int or schema_version not in (1, 2) or
+            not isinstance(data.get("checks"), dict)):
+        raise ValueError(
+            "Manual acceptance file must use schema_version 1 or 2 and a checks object")
+    missing = sorted(set(LEGACY_MANUAL_CHECKS) - set(data["checks"]))
+    allowed_checks = set(
+        MANUAL_CHECKS if schema_version == 2 else LEGACY_MANUAL_CHECKS)
+    extra = sorted(set(data["checks"]) - allowed_checks)
     if missing or extra:
-        raise ValueError(f"Manual acceptance checks mismatch; missing={missing}, extra={extra}")
+        raise ValueError(
+            f"Manual acceptance checks mismatch; missing={missing}, extra={extra}")
     allowed = {"pass", "fail", "not_run"}
+    checks = {name: {"status": "not_run"} for name in MANUAL_CHECKS}
+    checks.update(data["checks"])
     for key, value in data["checks"].items():
         if not isinstance(value, dict) or value.get("status") not in allowed:
             raise ValueError(f"Manual check {key} must be an object with pass/fail/not_run status")
-    failures = [key for key, value in data["checks"].items()
+    failures = [key for key, value in checks.items()
                 if value["status"] == "fail"]
-    pending = [key for key, value in data["checks"].items()
+    pending = [key for key, value in checks.items()
                if value["status"] == "not_run"]
     return {
         "status": "fail" if failures else "pending" if pending else "pass",
+        "source_schema_version": schema_version,
         "operator": data.get("operator"),
         "date": data.get("date"),
-        "checks": data["checks"],
+        "checks": checks,
         "failures": failures,
         "pending": pending,
     }, (["Manual acceptance has failed checks: " + ", ".join(failures)] if failures else
@@ -520,6 +551,7 @@ def markdown(report: dict) -> str:
                 f"- {item['input']} / {item['backend']} / {item['mode']}: "
                 f"{item['status']} — {item['reason']}.")
     lines.extend(["", "## Manual acceptance", "",
+                  f"Input schema: {report['manual_acceptance'].get('source_schema_version') or 'not supplied'}",
                   f"Status: **{report['manual_acceptance']['status']}**"])
     for key, value in report["manual_acceptance"].get("checks", {}).items():
         lines.append(f"- {key}: **{value['status']}**")

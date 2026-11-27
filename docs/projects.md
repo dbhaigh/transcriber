@@ -1,8 +1,9 @@
 # Native projects and sessions
 
-The WebView2 workstation saves `.transcriber` JSON projects. Version **2**
+The WebView2 workstation saves `.transcriber` JSON projects. Version **4**
 extends the existing project wrapper; the nested canonical score remains schema
 **1** and is the single source of truth for notation, timing and tablature.
+Video is stored as a referenced sidecar, never embedded in the project JSON.
 No database, archive library or neural runtime is required to open a project.
 
 ## Save, reopen and relocate
@@ -13,6 +14,10 @@ No database, archive library or neural runtime is required to open a project.
   recording beside it, byte for byte, under a unique name. Choose a separate
   folder, then move/share the project **and its referenced recording** together.
   This is a portable directory, not a self-contained single-file archive.
+- Video follows the same external-reference/project-copy distinction. The
+  project API can store an immutable sibling sidecar and update the project
+  atomically. Move/share the project with its sidecars. Missing or changed video
+  is reported independently; it does not prevent score or audio access.
 - **Score copy** writes a separate project without any recording reference.
   It does not change the open project or copy audio.
 - **Summary** shows audio ownership, score revision, model selection and export
@@ -30,6 +35,18 @@ non-WAV files the workflow checks only file availability: verify alignment
 manually before playing or re-transcribing. Even equal-sized, equal-duration WAVs
 can contain different performances. No audio content fingerprint is claimed.
 
+Video relinking checks the recorded file size and millisecond-resolution
+filesystem modification time before changing a reference. Video paths must be
+regular files; symbolic links are rejected. These fields provide
+a practical identity check, not a cryptographic content fingerprint; timestamps
+may vary across filesystems and toolchains, and same-size content changes within
+the timestamp resolution may not be detected. Explicit relinking also accepts a
+one-millisecond difference for recordings made by older versions whose clock
+conversion was approximate. A mismatch is otherwise rejected rather
+than silently accepting a different take. Video timing mappings record their
+stream/epoch, valid bounds, drift, residual uncertainty and provenance; an
+unestimated mapping is not treated as synchronized evidence.
+
 ### Audio storage policies
 
 | `audio.policy` | Meaning |
@@ -45,6 +62,17 @@ are never substituted for the original provenance: `original_reference`
 retains the acquisition path when available. This path is informational and is
 not used as a silent fallback.
 
+Video `policy` is either `external-reference` or `project-copy`. Copied videos
+require contained relative paths; external references may be absolute or
+project-relative. Video availability is reported as missing, not-a-regular-file,
+identity-mismatch or unavailable, independently of audio availability.
+Reopening preserves video timing, frame-scoped calibration and visual
+observations as separate evidence; observations do not update tablature.
+Relinking validates the recorded identity fields, not file-content identity.
+Record save/reopen/relink and note-seek checks in the
+[manual acceptance record](live-manual-acceptance.md); automated project tests
+do not establish camera or codec behavior on a workstation.
+
 Live recordings are saved as unique sibling float-WAV assets. Live capture also
 has its existing recovery audio asset; failure to create that recovery asset is
 reported and leaves a score-only recovery project. A named live-audio save
@@ -59,28 +87,48 @@ external references. No inference runs simply because a project is opened.
 Re-audition/reaccept optional source-isolation inputs after reopening; an old
 audition/acceptance flag is not portable proof that an external stem is valid.
 
-## Version-2 schema
+## Version-6 schema
 
-All fields emitted by the production serializer are required for version 2
+All fields emitted by the production serializer are required for version 6
 except the three automatic-inference flags accepted as absent for historical
-version-1 compatibility. Unknown fields are not preserved. Use the serializer
+version-1 compatibility. Versions 0-2 migrate with no video assets; version 3
+retains its video assets and receives empty clock calibration/undo fields.
+Version 4 retains its calibrated clock mappings and receives no invented
+fretboard geometry; version 5 retains its fretboard geometry and receives no
+invented visual observations or ranking weight. Migration is in memory. Unknown fields are not preserved. Use the serializer
 when changing native documents; editing JSON text by hand may invalidate its
 integrity check.
 
 | Root field | Type and contract |
 |---|---|
 | `format` | Literal `"transcriber-project"`. |
-| `project_schema_version` | Integer `2`; independent of nested score schema. |
+| `project_schema_version` | Integer `6`; independent of nested score schema. |
 | `id`, `title` | Nonempty strings, at most 256 / 4,096 bytes. |
 | `last_saved_path` | Last named save location; empty for unnamed sessions. Recovery hint, not the authority for resolving ordinary opens. |
 | `audio` | Policy, `reference_path`, `relative_to_project`, `sample_rate`, `channels`, `frame_count`, `original_reference`. Rates in Hz; frames are original interleaved sample frames, not channel samples. |
 | `analysis` | Settings and model references described below. |
 | `score` | Complete canonical score schema 1; no layout coordinates. |
-| `exports` | At most 32 unique format records (`musicxml`, `tablature`, `midi`), each with `format`, `path`, `score_revision`, `success`, `error`. Revision cannot be newer than the score. |
+| `exports` | At most 32 unique format records (`musicxml`, `tablature`, `midi`, `json`), each with `format`, `path`, `score_revision`, `success`, `error`. Revision cannot be newer than the score. |
 | `annotations` | At most 4,096 `{id,note_id,text}` objects. IDs unique; empty `note_id` means project-wide. Nonempty IDs must reference existing canonical notes. Each text at most 16,384 UTF-8 bytes. |
-| `fingering_alternatives` | At most 16 ranked sequence snapshots, with at most 100,000 positions in total. Each has `cost`, nine `cost_components`, and `positions:[{note_id,string,fret}]`. Strings are 1-based; frets relative to capo. Stable IDs, not transient array indices. |
+| `fingering_alternatives` | At most 16 ranked sequence snapshots, with at most 100,000 positions in total. Each has `cost`, ten `cost_components`, and `positions:[{note_id,string,fret}]`. Strings are 1-based; frets relative to capo. Stable IDs, not transient array indices. |
 | `fingering_alternatives_truncated` | Boolean; reports when the search or persistence budget omitted alternatives. Shown in Summary and the restored suggestion inspector. |
-| `integrity` | `{algorithm:"crc32-canonical-v2",value:"xxxxxxxx"}`. See below. |
+| `videos` | At most 64 video records. Each has a unique ID, storage policy/path, container/codec and media metadata, size/mtime identity, segment/epoch timing mappings, explicit gaps, and optional camera description. Project-copy paths are contained relative paths. New modification times are UTC milliseconds since the Unix epoch; legacy timestamps from the current filesystem-clock implementation and Windows-epoch timestamps are recognized. |
+| `videos[].fretboard_calibration` | `null` or one frame-scoped manual geometry calibration: segment epoch, source frame index, reference fret, string count, and four normalized image points marking the bass/treble edges at the nut and reference fret. The overlay estimates equal-tempered fret positions from these anchors; it does not track a moving guitar or identify notes. |
+| `visual_fingering_observations` | Up to 100,000 manual or model-sourced observations, each linked to an existing note, video, epoch and inclusive frame range. Stores visible/occluded/unknown state, candidate positions and nullable raw scores (not probabilities), plus the calibration snapshot used. Evidence never edits tablature. |
+| `integrity` | `{algorithm:"crc32-canonical-v6",value:"xxxxxxxx"}`. See below. |
+
+Each video segment stores a stream ID and epoch, first frame/count, presentation
+time bounds, and a clock mapping. Mapping provenance is `unestimated`,
+`arrival-time`, `calibration` or `manual`; residual error is optional. Each
+segment also stores nullable `calibration` and `manual_adjustment_prior`
+fields. Calibration records the audio sample rate, whether drift was estimated,
+audio-onset uncertainty and 3-256 marked events with audio/video frame indexes,
+estimated video presentation times and residuals. The optional prior mapping is
+a one-step manual-nudge undo, not a general undo history. Gap records identify
+dropped frames or discontinuities by epoch and frame index. Video bytes remain
+in external files; the 64 MiB limit applies to project JSON. See
+[video calibration](video.md#calibrating-a-take) for the procedure and timing
+limitations.
 
 The canonical score retains measured onset/offset seconds, source sample rate,
 tempo-map/quarter mappings, editable note/rest/voice/rhythm/tie/spelling data,
@@ -111,11 +159,16 @@ The remaining fields preserve:
 - `quantization`: `legacy`, `evidence` or `expressive`;
   `quantization_strength`, `minimum_rhythm_evidence`: finite 0-1 values;
 - `fingering_alternatives`: search-output budget 0-16;
-  `maximum_fret`: 0-36; `preferred_position`: 0 through that maximum.
+  `maximum_fret`: 0-36; `preferred_position`: 0 through that maximum;
+- `visual_disagreement_cost`: finite 0-1,000,000; defaults to zero and only
+  ranks disagreement with visible evidence. It is an analysis setting, not a
+  claim about performed fingering.
 
 Saved alternative costs preserve the existing component order:
 fret height, preferred position, hand movement, string preference, chord stretch,
-unassigned notes, repeated strings, string crossings, awkward transitions.
+unassigned notes, repeated strings, string crossings, awkward transitions,
+visual disagreement. Version-2 through version-5 payloads retain their original
+nine-component representation and canonical checksums.
 Their finite nonnegative sum must match `cost`. Imported positions must preserve
 their referenced pitches and respect tuning, capo and fret limits. Snapshots
 are suggestions, not proof of performed strings/fingers or calibrated confidence.
@@ -135,15 +188,21 @@ The browser/C++ undo stacks are intentionally reset on reopen. The accepted
 edited score and manual assignments are retained; reopening never rolls them
 back. Serializing stale asynchronous jobs, playback state, UI coordinates or
 unbounded whole-score undo snapshots would be unsafe and is not supported.
+The single retained prior video clock mapping is a separate, bounded exception
+for undoing the most recent manual nudge.
 
 ## Corruption checks and validation
 
-Version 2 requires a non-cryptographic CRC-32/IEEE integrity value. The
+Version 6 requires a non-cryptographic CRC-32/IEEE integrity value. The
 authoritative bytes are the production serializer's compact, ordered semantic
 payload **without** the `integrity` member. CRC uses initial `0xffffffff`,
 reflected polynomial `0xedb88320`, final XOR `0xffffffff`, and eight lowercase
 hexadecimal digits. The loader parses/validates known fields, reserializes that
-payload and compares the checksum before returning the document.
+payload and compares the checksum before returning the document. Versions 2 and
+3 are checked using their respective original canonical payloads before
+migration: v2 has no `videos` member, and v3 has no per-segment calibration or
+manual-undo fields. Versions 2-5 keep their original canonical serializer
+shape and checksum algorithm when loaded.
 Whitespace/member-order differences are therefore harmless; changed notes,
 paths, annotations or settings are detected. This is an application-specific
 canonicalization, not RFC 8785. Use
@@ -197,7 +256,13 @@ Migration paths are explicit:
 3. Project version 1 preserves score/audio/exports and supplies defaults for
    rhythm settings, annotation/alternative arrays and missing model metadata;
    the former audio path becomes informational original provenance.
-4. Version 2 validates its checksum; unknown future versions fail clearly.
+4. Version 2 validates its original checksum and migrates with no video assets.
+5. Version 3 validates video metadata/references and its original canonical
+   checksum, preserving the video assets without inventing calibration.
+6. Version 4 validates clock calibration, manual-undo metadata and its
+   canonical checksum.
+7. Version 5 validates optional frame-scoped fretboard geometry and its
+   canonical checksum; unknown future versions fail clearly.
 
 Migration is in-memory until the next explicit save; the original is not
 rewritten during open. Save under another name to retain an older-reader copy.
@@ -221,15 +286,16 @@ python tests\workstation_host.py --webview .\build-usability-webview-basic\trans
 
 The focused tests cover nonempty edited-score round trips, exact canonical score
 serialization, tuning/capo/manual tab, annotations, alternative costs, model
-metadata, v0/v1/standalone migration, checksums/truncation, validation limits,
-Unicode/spaced paths, copied-directory relocation, missing/mismatched WAVs,
-failed commits, immutable live assets and the example fixture. The actual
+metadata, v0-v3/standalone migration, checksums/truncation, video synchronization
+and calibration round trips, video identity/relink and sidecar failure behavior, validation
+limits, Unicode/spaced paths, copied-directory relocation, missing/mismatched
+WAVs, failed commits, immutable live assets and the example fixture. The actual
 Windows-host journey additionally exercises native save/reopen, copying,
 missing-audio relink without losing edited notes, and corruption errors.
 
 ### Verification results
 
-Verified on Windows with the existing LLVM-MinGW builds:
+Earlier project-format checks on Windows with the existing LLVM-MinGW builds:
 
 | Check | Result |
 |---|---|
@@ -242,5 +308,4 @@ Verified on Windows with the existing LLVM-MinGW builds:
 The host journeys use real WebView2/C++ save/open/copy/relink/export operations,
 not a static UI mock. Linux runtime behavior, physical power-loss fault injection,
 32 GiB copies, physical ASIO capture and hardware-provider inference were not
-tested in this project-format pass. The browser workflow ran in Chromium; a
-separate Node syntax check was skipped because Node is unavailable.
+tested in that project-format pass. The browser workflow ran in Chromium.

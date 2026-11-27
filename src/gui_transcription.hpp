@@ -5,15 +5,24 @@
 #include "transcribe/asio_capture.hpp"
 #include "transcribe/score.hpp"
 #include "transcribe/transcriber.hpp"
+#include "transcribe/video_capture.hpp"
 
 #include <filesystem>
 #include <cstdint>
 #include <functional>
+#include <optional>
 #include <stop_token>
 #include <string>
 #include <vector>
 
 namespace transcribe::gui {
+
+struct LiveVideoCaptureRequest {
+    bool require_video{};
+    std::string device_id;
+    video::VideoFormat requested_format;
+    std::filesystem::path output_path;
+};
 
 struct Request {
     bool use_asio{};
@@ -31,6 +40,7 @@ struct Request {
     AsioCaptureOptions asio_capture_options;
     std::string live_backend{"yin"};
     double live_hop_ms{250.0};
+    std::optional<LiveVideoCaptureRequest> video_capture;
     GuitarTabOptions guitar_tab_options;
     InterpretationOptions interpretation_options;
     bool preserve_expressive_timing{};

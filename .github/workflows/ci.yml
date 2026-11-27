@@ -72,6 +72,24 @@ jobs:
           path: out/packages/windows-native/*
           if-no-files-found: error
 
+  windows-video:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Configure video preset
+        run: cmake --preset windows-video
+      - name: Compile video-enabled tests
+        run: cmake --build --preset windows-video --target transcriber-tests --parallel
+      - name: Run fake-source video and visual tests only
+        run: >
+          ctest --test-dir out/build/windows-video -C Release
+          --output-on-failure
+          -R "video|camera|recorder|visual"
+          -E "Media Foundation|video_calibration_actual_host"
+
   linux:
     runs-on: ubuntu-24.04
     strategy:

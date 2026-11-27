@@ -135,6 +135,7 @@ LiveCaptureReport capture_asio_stream_impl(double seconds, live::AudioInputSink&
     state.session = &sink;
     state.format = format;
     state.stream_epoch = capture_options.stream_epoch;
+    state.timing_observer = capture_options.timing_observer;
     state.capacity = static_cast<std::uint64_t>(seconds * format.sample_rate);
     if (state.capacity == 0) throw std::invalid_argument("ASIO duration is shorter than one input frame.");
     if (stop_token.stop_requested()) return {};

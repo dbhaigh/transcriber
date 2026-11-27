@@ -361,8 +361,9 @@ std::vector<MeterHypothesis> rank_meters(std::vector<MeterHypothesis> meters,
     });
     const double best_score = raw_scores[order.front()];
     const double second_score = order.size() > 1 ? raw_scores[order[1]] : best_score;
-    const double evidence = std::min<double>(notes.size(), 24.0) /
-                            (std::min<double>(notes.size(), 24.0) + 8.0);
+    const double note_count = static_cast<double>(notes.size());
+    const double evidence = std::min(note_count, 24.0) /
+                            (std::min(note_count, 24.0) + 8.0);
     for (std::size_t rank = 0; rank < order.size(); ++rank) {
         const auto index = order[rank];
         const double gap = rank == 0 ? best_score - second_score :

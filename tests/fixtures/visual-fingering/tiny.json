@@ -1,0 +1,57 @@
+{
+  "schema_version": 1,
+  "dataset": {
+    "name": "handmade-visual-test",
+    "version": "1",
+    "provenance": "Four manually labeled synthetic fixture notes",
+    "license": "CC0-1.0"
+  },
+  "model": {
+    "id": "test-landmarks",
+    "sha256": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "provenance": "Hand-authored fixture predictions",
+    "license": "CC0-1.0"
+  },
+  "samples": [
+    {
+      "note_id": "train-1",
+      "performer": "performer-train",
+      "split": "train",
+      "visibility": "visible",
+      "truth": {"string": 1, "fret": 5},
+      "visual_candidates": [{"string": 1, "fret": 5, "raw_score": 0.8}],
+      "audio_only": {"string": 2, "fret": 5},
+      "barre_chord": false
+    },
+    {
+      "note_id": "validation-1",
+      "performer": "performer-validation",
+      "split": "validation",
+      "visibility": "occluded",
+      "truth": {"string": 6, "fret": 0},
+      "visual_candidates": [{"string": 5, "fret": 2, "raw_score": 0.4}],
+      "audio_only": {"string": 6, "fret": 0},
+      "barre_chord": false
+    },
+    {
+      "note_id": "test-1",
+      "performer": "performer-test",
+      "split": "test",
+      "visibility": "visible",
+      "truth": {"string": 2, "fret": 7},
+      "visual_candidates": [{"string": 2, "fret": 7, "raw_score": 0.7}],
+      "audio_only": {"string": 2, "fret": 8},
+      "barre_chord": true
+    },
+    {
+      "note_id": "test-2",
+      "performer": "performer-test",
+      "split": "test",
+      "visibility": "occluded",
+      "truth": {"string": 4, "fret": 10},
+      "visual_candidates": [],
+      "audio_only": {"string": 4, "fret": 10},
+      "barre_chord": false
+    }
+  ]
+}

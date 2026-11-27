@@ -12,10 +12,11 @@ window.runTranscriberWorkflowTests = async (studio) => {
   const key = (value, extra = {}) => doc.dispatchEvent(new studio.KeyboardEvent("keydown",
     { key: value, bubbles: true, ...extra }));
   const timeline = studio.TranscribeTimeline;
-  const viewNames = ["waveform", "spectrogram", "note-timeline", "standard-notation", "guitar-tablature"];
+  const viewNames = ["waveform", "spectrogram", "note-timeline", "standard-notation",
+    "guitar-tablature", "camera-preview", "video-review"];
   const viewTabs = viewNames.map(name => $(`view-tab-${name}`));
-  require(viewTabs.length === 5 && $("view-tab-note-timeline").getAttribute("aria-selected") === "true",
-    "The note timeline is not the initial selection in the five-view tab strip");
+  require(viewTabs.length === 7 && $("view-tab-note-timeline").getAttribute("aria-selected") === "true",
+    "The note timeline is not the initial selection in the seven-view tab strip");
   viewTabs.forEach((tab, index) => {
     tab.click();
     require(tab.getAttribute("aria-selected") === "true" &&
@@ -37,9 +38,9 @@ window.runTranscriberWorkflowTests = async (studio) => {
     "Arrow-key navigation did not move selection and focus to the next view");
   $("view-tab-spectrogram").dispatchEvent(new studio.KeyboardEvent("keydown",
     { key: "End", bubbles: true }));
-  require($("view-tab-guitar-tablature").getAttribute("aria-selected") === "true",
+  require($("view-tab-video-review").getAttribute("aria-selected") === "true",
     "End did not select the last display tab");
-  $("view-tab-guitar-tablature").dispatchEvent(new studio.KeyboardEvent("keydown",
+  $("view-tab-video-review").dispatchEvent(new studio.KeyboardEvent("keydown",
     { key: "Home", bubbles: true }));
   require($("view-tab-waveform").getAttribute("aria-selected") === "true",
     "Home did not select the first display tab");
@@ -50,7 +51,7 @@ window.runTranscriberWorkflowTests = async (studio) => {
   require($("score-zoom-controls").hidden && $("note-legend").hidden,
     "Score-specific controls remained visible on an audio tab");
   $("view-tab-note-timeline").click();
-  checks.push("five accessible display tabs, keyboard navigation, contextual controls and canvas resizing");
+  checks.push("seven accessible display tabs, keyboard navigation, contextual controls and canvas resizing");
   require(!$("journey-guide").hidden && $("journey-open").getAttribute("aria-current") === "step",
     "First-run workflow did not identify opening a recording");
   require(!$("instrument-prior").closest("details") && !$("quality-mode").closest("details"),
@@ -73,9 +74,62 @@ window.runTranscriberWorkflowTests = async (studio) => {
     "Sample position conversion");
   require(timeline.time(timeline.x(3, 10, 500), 10, 500) === 3, "Canvas coordinate inverse");
   checks.push("sample/second/quarter and canvas mappings");
-  host({ type: "ready", onnx: true, asio: true, verovio: false });
+  host({ type: "ready", onnx: true, asio: true, verovio: false, video: true });
+  host({ type: "visual-analysis-metrics", metrics: {
+    frames_inferred: 12, frames_stale: 3, frames_superseded: 5,
+    frames_without_calibration: 2, observations_emitted: 7,
+    model_errors: 1, worker_errors: 0, callback_errors: 0,
+    last_error: "visual model inference failed",
+  } });
+  require($("health-video-analysis-skips").textContent === "8" &&
+    $("health-video-analysis-status").textContent === "error (1)" &&
+    $("health-video-analysis-status").title === "visual model inference failed",
+    "Visual analysis skip/error metrics were not surfaced in the health strip");
+  checks.push("visual-analysis skip, inference and error reporting");
   host({ type: "asio-devices", devices: [{ id: 0, name: "Test ASIO", default: true,
     channels: 2, sample_rates: [44100, 48000], preferred_sample_rate: 48000 }] });
+  host({ type: "camera-devices", devices: [{ id: "camera-test", name: "Test camera",
+    formats: [{ width: 640, height: 480, fps: 30, subtype: "RGB32" },
+      { width: 320, height: 240, fps: 15, subtype: "YUY2" }] }] });
+  require(!$("camera-device").disabled && !$("camera-format").disabled,
+    "Camera selection and format setup stayed disabled when video capture is available");
+  $("camera-format").value = "1";
+  $("camera-format").dispatchEvent(new studio.Event("change", { bubbles: true }));
+  require(JSON.parse(studio.localStorage.getItem("transcribe.paths") || "{}").cameraFormat === "1",
+    "Camera format preference was not persisted");
+  $("video-enabled").checked = true;
+  $("video-enabled").dispatchEvent(new studio.Event("change", { bubbles: true }));
+  $("require-video").checked = true;
+  $("require-video").dispatchEvent(new studio.Event("change", { bubbles: true }));
+  $("video-path").value = "C:\\recordings\\take.mp4";
+  $("video-path").dispatchEvent(new studio.Event("change", { bubbles: true }));
+  require(JSON.parse(studio.localStorage.getItem("transcribe.paths") || "{}").videoEnabled &&
+    JSON.parse(studio.localStorage.getItem("transcribe.paths") || "{}").requireVideo,
+    "Camera recording preferences were not persisted");
+  $("camera-preview-toggle").click();
+  require(studio.__messages.at(-1).startsWith("start-preview|") &&
+    new URLSearchParams(studio.__messages.at(-1).split("|")[1]).get("camera_subtype") === "YUY2",
+    "Camera preview did not send the selected format to the host");
+  host({ type: "camera-preview-status", running: true,
+    transport: "Reduced JPEG preview · 2 fps",
+    status: "Reduced preview: shared buffers unavailable." });
+  require($("camera-preview-toggle").textContent === "Stop camera preview" &&
+    $("camera-preview-toggle").getAttribute("aria-pressed") === "true" &&
+    $("camera-preview-transport").textContent.includes("Reduced JPEG"),
+    "The reduced-preview transport limitation was not disclosed");
+  studio.__sharedBufferHost({
+    additionalData: { type: "camera-preview", width: 1, height: 1 },
+    getBuffer: () => new Uint8Array([0, 0, 255, 255]).buffer,
+  });
+  require($("camera-preview-canvas").width === 1 &&
+    $("camera-preview-canvas").height === 1,
+    "Shared-buffer preview pixels were not rendered to the preview canvas");
+  $("camera-preview-toggle").click();
+  require(studio.__messages.at(-1).startsWith("stop-preview|"),
+    "Camera preview stop did not reach the host");
+  host({ type: "camera-preview-status", running: false, status: "Camera preview stopped." });
+  $("view-tab-note-timeline").click();
+  checks.push("camera enumeration, format selection, shared-buffer rendering, reduced-preview disclosure, and preview stop");
   $("live-backend").value = "spectral";
   $("live-backend").dispatchEvent(new studio.Event("change", { bubbles: true }));
   doc.querySelector('.segment[data-mode="asio"]').click();
@@ -91,6 +145,13 @@ window.runTranscriberWorkflowTests = async (studio) => {
     "Record did not reach the production backend protocol");
   require(new URLSearchParams(studio.__messages.at(-1).split("|")[1]).get("live_hop_ms") === "375",
     "Windowed-backend hop interval was not exposed or sent with capture");
+  const captureFields = new URLSearchParams(studio.__messages.at(-1).split("|")[1]);
+  require(captureFields.get("video_enabled") === "1" &&
+    captureFields.get("require_video") === "1" &&
+    captureFields.get("camera_width") === "320" &&
+    captureFields.get("camera_subtype") === "YUY2" &&
+    captureFields.get("video_path") === "C:\\recordings\\take.mp4",
+    "Camera format, required-video selection, and destination were not sent with the take");
   require(!$("pause-analysis").classList.contains("hidden"), "Capture pause control is missing");
   host({ type: "live-status", version: 1, job: 1, state: "arming", status: "Starting capture" });
   host({ type: "live-status", version: 1, job: 1, state: "capturing",
@@ -114,7 +175,7 @@ window.runTranscriberWorkflowTests = async (studio) => {
   const observed = { count: 4, p50_ms: 12, p95_ms: 24, p99_ms: 30 };
   const sendBatch = (sequence, detail = {}, job = 1) => host({
     type: "live-event-batch",
-    version: 1,
+    version: 3,
     job,
     sequence,
     sample_rate: 48000,
@@ -151,6 +212,15 @@ window.runTranscriberWorkflowTests = async (studio) => {
     },
     driver_input_latency_ms: 2.5,
     callback_period_ms: 10,
+    video: {
+      active: true,
+      measured_fps: 27.5,
+      preview_skips: 5,
+      recording_drops: 2,
+      segments: 1,
+      encoder_state: "recording",
+      mapping_provenance: "arrival-time-estimate",
+    },
     status: { state: "capturing", message: "Recording; live analysis active" },
     ...detail,
   });
@@ -186,6 +256,13 @@ window.runTranscriberWorkflowTests = async (studio) => {
   require(delivered.length === 2 && $("note-list").textContent.includes("STABILIZED") &&
     $("piano-roll").dataset.stabilizedNotes === "1",
     "Coalescing lost note revisions or stabilized rendering");
+  require($("health-video-fps").textContent === "27.5 fps" &&
+    $("health-video-preview-skips").textContent === "5" &&
+    $("health-video-recording-drops").textContent === "2" &&
+    $("health-video-segments").textContent === "1" &&
+    $("health-video-encoder").textContent === "recording" &&
+    $("health-video-sync").textContent === "arrival-time-estimate",
+    "Video recording and synchronization health were not shown independently");
   require($("recording-timer").textContent === "00:12.3", "Recording timer is not sample-time based");
   require($("live-diagnostics").textContent.includes("queue 3/8") &&
     $("status-text").textContent === "Recording; live analysis active",
@@ -264,6 +341,9 @@ window.runTranscriberWorkflowTests = async (studio) => {
       provisional_target_misses: 0,
       stabilized_target_misses: 0,
       overloaded: true,
+      overload_observed: true,
+      loss_observed: true,
+      degraded_reasons: (1 << 1) | (1 << 3) | (1 << 5) | (1 << 6),
       input_queue_depth: 8,
       input_queue_capacity: 8,
       event_queue_depth: 64,
@@ -286,12 +366,14 @@ window.runTranscriberWorkflowTests = async (studio) => {
     $("health-analysis-execution").textContent === "unmeasured" &&
     $("health-ui-dispatch").textContent === "unmeasured" &&
     $("health-provisional-target").textContent.startsWith("unmeasured") &&
-    $("health-overload").textContent.includes("OVERLOAD: active") &&
+    $("health-overload").textContent.includes("OVERLOAD NOW: active") &&
     $("health-overload").textContent.includes("3 blocks") &&
+    $("health-take-loss").textContent.includes("TAKE LOSS:") &&
+    $("health-take-loss").dataset.state === "active" &&
     $("health-input-gap").textContent.includes("INPUT GAP: detected") &&
     $("health-input-gap").textContent.includes("960 missing frames") &&
     $("live-diagnostics").textContent.includes("not physical end-to-end latency"),
-    "Zero observations, queue overload and known input gaps were not reported distinctly");
+    "Zero observations, current overload and persistent take loss were not reported distinctly");
 
   const paintCount = Number($("piano-roll").dataset.paintCount);
   for (let sequence = 7; sequence < 17; sequence += 1) {
@@ -713,15 +795,19 @@ window.runTranscriberWorkflowTests = async (studio) => {
     project_path: "C:\\projects\\take.transcriber", title: "Version two",
     summary: "Project-owned copy", audio_path: "C:\\projects\\recording.wav",
     annotation_text: "Keep the expressive timing.",
+    exports: { json: "C:\\exports\\accepted.score.json" },
     settings: { quantization: "evidence", quantization_strength: .35,
       minimum_rhythm_evidence: .8, retain_review_evidence: true, bounded_inference: false },
   };
+  $("json-path").value = "C:\\exports\\previous.score.json";
   host({ type: "complete", success: true, notes, metadata, project: projectV2,
     fingering: { notes: [] }, summary: "Restored project" });
   require($("project-annotation").value === projectV2.annotation_text &&
     $("quantization-mode").value === "evidence" &&
     $("quantization-strength").value === "0.35" && $("rhythm-evidence").value === "0.8" &&
     $("review-mode").checked, "Project settings/annotations were not restored");
+  require($("json-path").value === projectV2.exports.json,
+    "Project JSON export path was not restored");
   $("project-annotation").value = "Reviewed phrase.";
   $("project-annotation").dispatchEvent(new studio.Event("input", { bubbles: true }));
   require($("save-state").textContent === "Unsaved edits", "Annotation edit was not marked unsaved");
@@ -964,12 +1050,346 @@ window.runTranscriberWorkflowTests = async (studio) => {
     !$("tempo-auto").checked && $("meter-control").value === "3/4" &&
     $("key-control").value === "-2" && $("minor-control").checked,
     "New reset transcription/setup preferences");
+  require($("camera-device").value === "camera-test" &&
+    $("camera-format").value === "1" && $("video-enabled").checked &&
+    $("require-video").checked && $("video-path").value === "C:\\recordings\\take.mp4",
+    "New cleared retained camera, format, or video recording preferences");
   require(resetAutosave.get("tuning") === "custom" &&
     resetAutosave.get("tuning_pitches") === "64,59,55,50,45,40" &&
     resetAutosave.get("instrument") === "bass" &&
     resetAutosave.get("quantization") === "evidence",
     "New did not persist retained setup preferences to the empty recovery project");
-  checks.push("New clears project and source state, preserves setup, and autosaves retained custom tuning");
+  checks.push("New clears project/source state while preserving transcription and camera setup preferences");
+  const reviewVideo = {
+    id: "camera-review-test",
+    asset_index: 0,
+    available: true,
+    source_url: "",
+    camera_description: "Overhead camera",
+    nominal_fps: 30,
+    duration_seconds: 2,
+    segments: [{
+      epoch: "1",
+      first_frame: "0",
+      frame_count: "60",
+      first_presentation_time_ns: "1000000000",
+      last_presentation_time_ns: "3000000000",
+      file_frame_offset: "0",
+      mapping: {
+        provenance: "arrival-time-estimate",
+        stream_origin_ns: "1000000000",
+        valid_stream_start_ns: "1000000000",
+        valid_stream_end_ns: "3000000000",
+        audio_time_at_stream_origin_seconds: 0,
+        valid_audio_start_seconds: 0,
+        valid_audio_end_seconds: 2,
+        drift_ppm: 0,
+        residual_error_seconds: .01,
+      },
+    }],
+    gaps: [{ epoch: "1", frame_index: "15", kind: "dropped-frame" }],
+  };
+  const multiSegmentVideo = {
+    ...reviewVideo,
+    gaps: [...reviewVideo.gaps, { epoch: "1", frame_index: "30", kind: "dropped-frame" }],
+    segments: [
+      { ...reviewVideo.segments[0], last_presentation_time_ns: "2966666667" },
+      { ...reviewVideo.segments[0], epoch: "2", first_frame: "0", frame_count: "30",
+        first_presentation_time_ns: "0", last_presentation_time_ns: "966666667",
+        file_frame_offset: "58", mapping: {
+          ...reviewVideo.segments[0].mapping, stream_origin_ns: "0",
+          valid_stream_start_ns: "0", valid_stream_end_ns: "966666667",
+          audio_time_at_stream_origin_seconds: 3, valid_audio_start_seconds: 3,
+          valid_audio_end_seconds: 3.966666667,
+        } },
+    ],
+  };
+  const secondSegmentTarget = studio.TranscribeVideoReview.mapAudioTime(multiSegmentVideo, 3.5);
+  require(secondSegmentTarget.kind === "frame" && secondSegmentTarget.fileFrame === 73n &&
+    Math.abs(secondSegmentTarget.videoTime - 2.466666767) < .000001,
+    "A later segment did not seek using the preceding segment's presentation duration");
+  send("project-videos", [reviewVideo]);
+  send("accepted-score", { notes: [
+    { id: "video-note-onset", start: .4, duration: .2 },
+    { id: "video-note-gap", start: .5, duration: .2 },
+  ] });
+  send("score-selection", { id: "video-note-onset" });
+  require($("video-review-player").dataset.targetTime === "0.400000" &&
+    $("video-review-status").textContent.includes("Selected note onset 0.400 s") &&
+    $("video-review-status").textContent.includes("Approximate synchronization") &&
+    $("video-review-status").textContent.includes("uncertainty"),
+    "Selecting a note did not seek the take video or disclose approximate-sync uncertainty");
+  send("score-selection", { id: "video-note-gap" });
+  require($("video-review-stage").hidden &&
+    $("video-review-status").textContent.includes("No video at this time") &&
+    $("video-review-status").textContent.includes("neighboring frame is not shown"),
+    "A dropped frame displayed a neighboring video frame");
+  const missingVideo = {
+    ...reviewVideo,
+    id: "camera-missing-test",
+    available: false,
+    availability: "missing",
+    status_message: "The saved video file is missing.",
+  };
+  send("project-videos", [missingVideo]);
+  require(!$("video-review-relink").hidden &&
+    $("video-review-empty").textContent.includes("missing"),
+    "A missing project video did not offer the relink action");
+  $("video-review-relink").click();
+  require(studio.__messages.at(-1).startsWith("browse|") &&
+    new URLSearchParams(studio.__messages.at(-1).split("|")[1])
+      .get("field") === "project-video-relink",
+    "The missing-video action did not open the project-video relink picker");
+  host({ type: "field", field: "project-video-relink", value: "D:\\video\\take.mp4" });
+  const videoRelink = new URLSearchParams(studio.__messages.at(-1).split("|")[1]);
+  require(studio.__messages.at(-1).startsWith("relink-project-video|") &&
+    videoRelink.get("video_id") === "camera-missing-test" &&
+    videoRelink.get("path") === "D:\\video\\take.mp4",
+    "Relinking did not identify the selected project video asset");
+  checks.push("note-onset video seek, gap-safe no-video display, missing-video relink and approximate-sync uncertainty");
+
+  const calibrationPlayer = $("video-review-player");
+  let mockVideoTime = 0;
+  let mockVideoSource = "";
+  let mockVideoReadyState = 4;
+  Object.defineProperties(calibrationPlayer, {
+    currentTime: { configurable: true, get: () => mockVideoTime, set: value => { mockVideoTime = value; } },
+    src: { configurable: true, get: () => mockVideoSource, set: value => { mockVideoSource = value; } },
+    readyState: { configurable: true, get: () => mockVideoReadyState },
+    seeking: { configurable: true, get: () => false },
+    paused: { configurable: true, get: () => true },
+  });
+  calibrationPlayer.load = () => {};
+  calibrationPlayer.pause = () => {};
+  const calibrationVideo = { ...reviewVideo, source_url: "mock-project-video" };
+  send("project-videos", [calibrationVideo]);
+  $("video-calibration").open = true;
+  $("video-calibration").dispatchEvent(new studio.Event("toggle"));
+  const notesBeforeCalibration = $("note-list").textContent;
+  $("video-calibration-detect").click();
+  require(studio.__messages.at(-1).startsWith("detect-video-calibration|"),
+    "Calibration did not request native audio-onset detection");
+  host({ type: "error", message: "Synthetic onset detection failure" });
+  require($("video-calibration-status").textContent.includes("Synthetic onset detection failure") &&
+    !$("video-calibration-detect").disabled,
+    "A native calibration error was not surfaced or left detection locked");
+  $("video-calibration-detect").click();
+  host({ type: "calibration-detection-started", video_id: calibrationVideo.id });
+  const calibrationOnsets = [
+    { audio_frame: "19200", seconds: .4, uncertainty_seconds: .02 },
+    { audio_frame: "38400", seconds: .8, uncertainty_seconds: .02 },
+    { audio_frame: "57600", seconds: 1.2, uncertainty_seconds: .02 },
+  ];
+  host({ type: "video-calibration-onsets", video_id: calibrationVideo.id,
+    success: true, sample_rate: 48000, onsets: calibrationOnsets });
+  for (const [index, fileFrame] of [10, 19, 29].entries()) {
+    $("video-calibration-onset").value = calibrationOnsets[index].audio_frame;
+    if (index === 0) mockVideoReadyState = 1;
+    $("video-calibration-frame").value = String(fileFrame);
+    $("video-calibration-frame").dispatchEvent(new studio.Event("input", { bubbles: true }));
+    if (index === 0) {
+      require($("video-calibration-mark").disabled,
+        "A video frame could be paired before decoding completed");
+      mockVideoReadyState = 4;
+      calibrationPlayer.dispatchEvent(new studio.Event("loadeddata"));
+    }
+    if (index === 1) {
+      require(calibrationPlayer.dataset.targetTime === "0.666667",
+        "A frame after a recorded gap was sought using its encoded ordinal instead of its presentation time");
+    }
+    require(!$("video-calibration-mark").disabled,
+      `A decoded calibration frame was not markable at pair ${index + 1}`);
+    $("video-calibration-mark").click();
+  }
+  require($("video-calibration-pairs").children.length === 3,
+    "The guided calibration did not retain three marked event pairs");
+  $("video-calibration-fit").click();
+  const fitRequest = new URLSearchParams(studio.__messages.at(-1).split("|")[1]);
+  require(studio.__messages.at(-1).startsWith("preview-video-calibration|") &&
+    fitRequest.get("pairs") === "19200,10;38400,20;57600,30" &&
+    fitRequest.get("epoch") === "1",
+    "Calibration did not pair detected audio with the selected source frames across a gap");
+  const preview = {
+    type: "video-calibration-preview", video_id: calibrationVideo.id, epoch: "1",
+    offset_seconds: .1, drift_ppm: 50, drift_estimated: true,
+    rms_residual_seconds: .004, audio_uncertainty_seconds: .02,
+    events: calibrationOnsets.map((onset, index) => ({
+      audio_frame: onset.audio_frame, audio_seconds: onset.seconds,
+      video_frame: String((index + 1) * 10), residual_seconds: .001,
+    })),
+  };
+  host(preview);
+  require(!$("video-calibration-preview").hidden &&
+    $("video-calibration-result").textContent.includes("50.0 ppm") &&
+    $("video-calibration-residuals").children.length === 3 &&
+    calibrationVideo.segments[0].mapping.provenance === "arrival-time-estimate",
+    "Fit preview did not display residuals without changing the existing mapping");
+  $("video-calibration-reject").click();
+  require(studio.__messages.at(-1).startsWith("discard-video-calibration|"),
+    "Rejecting the calibration did not reach the native host");
+  host({ type: "video-calibration-discarded" });
+  require($("video-calibration-preview").hidden &&
+    $("video-calibration-status").textContent.includes("unchanged") &&
+    calibrationVideo.segments[0].mapping.provenance === "arrival-time-estimate",
+    "Rejecting calibration changed the existing mapping");
+  $("video-calibration-fit").click();
+  host(preview);
+  $("video-calibration-accept").click();
+  require(studio.__messages.at(-1).startsWith("accept-video-calibration|") &&
+    calibrationVideo.segments[0].mapping.provenance === "arrival-time-estimate",
+    "Calibration was not explicitly accepted or changed before host confirmation");
+  const calibratedSegment = {
+    ...calibrationVideo.segments[0],
+    mapping: { ...calibrationVideo.segments[0].mapping, provenance: "calibration-event",
+      audio_time_at_stream_origin_seconds: .1, drift_ppm: 50, residual_error_seconds: .004 },
+    manual_can_undo: false,
+    calibration: { audio_sample_rate: 48000, drift_estimated: true,
+      audio_uncertainty_seconds: .02, events: preview.events },
+  };
+  const calibratedVideo = { ...calibrationVideo, segments: [calibratedSegment] };
+  host({ type: "video-calibration-updated", message: "Calibration accepted. Save the project to keep it.",
+    project: { videos: [calibratedVideo] } });
+  require($("video-calibration-preview").hidden &&
+    $("video-calibration-saved").textContent.includes("3 marked pairs") &&
+    $("video-calibration-saved-pairs").children.length === 3 &&
+    $("save-state").dataset.dirty === "true" &&
+    $("note-list").textContent === notesBeforeCalibration,
+    "Accepted calibration was not shown as unsaved or it changed the score");
+  const messagesBeforeInvalidNudge = studio.__messages.length;
+  $("video-clock-nudge").value = "0";
+  $("video-clock-later").click();
+  require(studio.__messages.length === messagesBeforeInvalidNudge &&
+    $("video-calibration-status").textContent.includes("between 0.1 and 10,000"),
+    "An invalid clock nudge was sent or did not report its valid range");
+  $("video-clock-nudge").value = "10";
+  $("video-clock-later").click();
+  const nudgeRequest = new URLSearchParams(studio.__messages.at(-1).split("|")[1]);
+  require(studio.__messages.at(-1).startsWith("nudge-video-clock|") &&
+    nudgeRequest.get("milliseconds") === "10" && nudgeRequest.get("epoch") === "1",
+    "Clock nudge did not target the selected segment");
+  const nudgedSegment = { ...calibratedSegment, manual_can_undo: true,
+    mapping: { ...calibratedSegment.mapping, provenance: "manual-adjustment",
+      audio_time_at_stream_origin_seconds: .11 } };
+  host({ type: "video-calibration-updated", message: "Video clock adjusted. Save the project to keep it.",
+    project: { videos: [{ ...calibratedVideo, segments: [nudgedSegment] }] } });
+  require(!$("video-clock-undo").disabled, "Manual clock adjustment did not offer undo");
+  $("video-clock-undo").click();
+  require(studio.__messages.at(-1).startsWith("undo-video-clock-nudge|"),
+    "Clock undo did not reach the native host");
+  host({ type: "video-calibration-updated", message: "Video clock adjustment undone.",
+    project: { videos: [calibratedVideo] } });
+  require($("note-list").textContent === notesBeforeCalibration,
+    "Calibration or clock nudging changed score notes");
+  $("fretboard-calibration").open = true;
+  $("fretboard-calibration").dispatchEvent(new studio.Event("toggle"));
+  const fretboardStage = $("video-review-stage");
+  require(!fretboardStage.hidden && !$("fretboard-mark-corners").disabled,
+    "Fretboard geometry controls did not require a ready reference frame");
+  $("fretboard-overlay").getBoundingClientRect = () =>
+    ({ left: 0, top: 0, width: 1000, height: 1000 });
+  $("fretboard-mark-corners").click();
+  for (const [x, y] of [[200, 800], [200, 200], [800, 200], [800, 800]]) {
+    $("fretboard-overlay").dispatchEvent(new studio.MouseEvent("pointerdown", {
+      bubbles: true, clientX: x, clientY: y,
+    }));
+  }
+  require(!$("fretboard-save").disabled &&
+    $("fretboard-calibration-points").children.length === 4 &&
+    $("fretboard-overlay").querySelectorAll(".fretboard-string").length === 6 &&
+    $("fretboard-overlay").querySelectorAll(".fretboard-fret").length === 12,
+    "Fretboard corners did not generate the expected perspective grid");
+  $("fretboard-save").click();
+  const fretboardRequest = new URLSearchParams(studio.__messages.at(-1).split("|")[1]);
+  require(studio.__messages.at(-1).startsWith("save-fretboard-calibration|") &&
+    fretboardRequest.get("video_id") === calibrationVideo.id &&
+    fretboardRequest.get("reference_frame") &&
+    fretboardRequest.get("reference_fret") === "12" &&
+    fretboardRequest.get("string_count") === "6" &&
+    Number(fretboardRequest.get("nut_bass_x")) === .2,
+    "Saving fretboard geometry did not send its normalized, frame-scoped calibration");
+  const calibratedGeometry = {
+    reference_epoch: fretboardRequest.get("reference_epoch"),
+    reference_frame: fretboardRequest.get("reference_frame"),
+    reference_fret: 12,
+    string_count: 6,
+    nut_bass_edge: { x: .2, y: .8 },
+    nut_treble_edge: { x: .2, y: .2 },
+    reference_treble_edge: { x: .8, y: .2 },
+    reference_bass_edge: { x: .8, y: .8 },
+  };
+  host({ type: "fretboard-calibration-updated",
+    message: "Fretboard calibration updated. Save the project to keep it.",
+    project: { videos: [{ ...calibrationVideo,
+      fretboard_calibration: calibratedGeometry }] } });
+  require($("save-state").dataset.dirty === "true" &&
+    $("fretboard-overlay").querySelectorAll(".fretboard-string").length === 6,
+    "Fretboard geometry was not marked unsaved or rendered from project metadata");
+  $("fretboard-clear").click();
+  require(studio.__messages.at(-1).startsWith("clear-fretboard-calibration|"),
+    "Clearing fretboard geometry did not reach the native host");
+  host({ type: "fretboard-calibration-updated",
+    message: "Fretboard calibration cleared. Save the project to keep it.",
+    project: { videos: [{ ...calibrationVideo, fretboard_calibration: null }] } });
+  require($("fretboard-overlay").querySelectorAll(".fretboard-string").length === 0,
+    "Clearing fretboard geometry left a stale overlay");
+  host({ type: "complete", success: true, metadata,
+    notes: [{ id: "visual-note", midi: 64, name: "E4", start: .1, duration: .5 }],
+    fingering: { notes: [{ string: 0, fret: -1, candidates: [] }] },
+    summary: "visual observation fixture" });
+  send("engraving-select", { id: "visual-note" });
+  send("score-selection", { id: "visual-note" });
+  const visualFret = 64 - 59 - Number($("capo-fret").value);
+  $("visual-observation-state").value = "visible";
+  $("visual-observation-string").value = "2";
+  $("visual-observation-fret").value = String(visualFret);
+  $("save-visual-observation").click();
+  const observationRequest = new URLSearchParams(
+    studio.__messages.at(-1).split("|")[1]);
+  require(studio.__messages.at(-1).startsWith(
+    "save-visual-fingering-observation|") &&
+    observationRequest.get("note_id") === "visual-note" &&
+    observationRequest.get("video_id") === calibrationVideo.id &&
+    observationRequest.get("string") === "2" &&
+    observationRequest.get("fret") === String(visualFret) &&
+    observationRequest.get("first_frame") === observationRequest.get("last_frame"),
+    "Manual visual evidence did not include its selected note and current video frame");
+  const visualObservation = {
+    id: observationRequest.get("id"), note_id: "visual-note",
+    video_id: calibrationVideo.id, epoch: observationRequest.get("epoch"),
+    first_frame: observationRequest.get("first_frame"),
+    last_frame: observationRequest.get("last_frame"), state: "visible",
+    source: "Manual", candidates: [{
+      string: 2, fret: visualFret, raw_score: null,
+    }],
+  };
+  host({ type: "visual-fingering-updated",
+    message: "Visual fingering observation saved as review evidence.",
+    project: { videos: [calibrationVideo],
+      visual_fingering_observations: [visualObservation],
+      settings: { visual_disagreement_cost: 0 } },
+    fingering: { notes: [{ string: 0, fret: -1, candidates: [] }] } });
+  require($("edit-string").value === "0" && $("edit-fret").value === "0" &&
+    $("visual-fingering-observations").textContent.includes("Manual") &&
+    $("visual-fingering-observations").textContent.includes(
+      `Accept S2 · F${visualFret}`),
+    `Saving an observation changed tablature or failed to expose explicit acceptance: ` +
+    `${$("edit-pitch").value}/${$("edit-string").value}/${$("edit-fret").value}; ` +
+    `${$("visual-fingering-observations").textContent}`);
+  const acceptVisualPosition = Array.from(
+    $("visual-fingering-observations").querySelectorAll("button"))
+    .find(button => button.textContent.includes(`Accept S2 · F${visualFret}`));
+  require(Boolean(acceptVisualPosition), "Compatible visual candidate was not reviewable");
+  acceptVisualPosition.click();
+  require($("edit-string").value === "2" &&
+    $("edit-fret").value === String(visualFret),
+    "Explicit visual-position acceptance did not use the protected manual edit path");
+  $("visual-fingering-observations").querySelector("button.button-quiet").click();
+  require(studio.__messages.at(-1).startsWith(
+    "remove-visual-fingering-observation|"),
+    "Removing a visual observation did not reach the native host");
+  checks.push("visual observations remain separate from tablature until explicit protected acceptance");
+  checks.push("frame-scoped fretboard geometry calibration, perspective grid, persistence, clear, and score preservation");
+  checks.push("guided audio/video event pairing, preview rejection and acceptance, residuals, manual nudge and undo");
   require(studio.__errors.length === 0, `Browser errors: ${studio.__errors.join("; ")}`);
   return checks;
 };

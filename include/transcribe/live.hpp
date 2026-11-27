@@ -207,6 +207,41 @@ struct LatencySummary {
     double p99_seconds{};
 };
 
+enum class LiveDegradedReason : std::uint32_t {
+    QueuePressure = 1U << 0,
+    InputRefused = 1U << 1,
+    InputRejected = 1U << 2,
+    InputGap = 1U << 3,
+    SequenceGap = 1U << 4,
+    AnalysisSkipped = 1U << 5,
+    EventsDropped = 1U << 6,
+    MarkersCoalesced = 1U << 7,
+    RecordingTruncated = 1U << 8,
+    ModelErrors = 1U << 9,
+    TrackedNotesRefused = 1U << 10
+};
+
+constexpr std::uint32_t degraded_reason_bit(LiveDegradedReason reason) noexcept {
+    return static_cast<std::uint32_t>(reason);
+}
+
+struct LiveVideoMetrics {
+    bool active{};
+    bool degraded{};
+    std::uint32_t width{};
+    std::uint32_t height{};
+    double nominal_fps{};
+    double measured_fps{};
+    std::uint64_t recording_drops{};
+    std::uint64_t preview_skips{};
+    std::size_t segment_count{};
+    std::size_t synchronization_observations{};
+    std::string encoder_state{"idle"};
+    std::string mapping_provenance{"unestimated"};
+    std::optional<double> mapping_residual_seconds;
+    std::string status;
+};
+
 struct LiveMetrics {
     // Block capture timestamp -> ingestion by the ingest worker (queue wait only).
     LatencySummary capture_latency;
@@ -260,10 +295,17 @@ struct LiveMetrics {
     std::size_t event_queue_depth{};
     std::uint64_t current_lag_frames{};
     std::uint64_t sequence_gaps{};
+    // `overloaded` is instantaneous; this remains true if a queue/lag threshold was reached earlier.
+    bool overload_observed{};
+    // Persistent evidence that this take lost input, events, or analysis work.
+    bool loss_observed{};
+    // Bitwise LiveDegradedReason values; QueuePressure alone does not imply data loss.
+    std::uint32_t degraded_reasons{};
     std::uint64_t provisional_target_misses{};
     std::uint64_t stabilized_target_misses{};
     double target_provisional_seconds{};
     double target_stabilized_seconds{};
+    std::optional<LiveVideoMetrics> video;
 };
 
 struct LatencyBudget {

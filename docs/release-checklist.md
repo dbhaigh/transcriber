@@ -95,6 +95,13 @@ acceptance. A CI-generated `pending` report is not a release sign-off.
   arriving, then pause/stop/retranscribe; confirm canceled/stale jobs do not
   overwrite edits. Save the signed result using the schema in
   [Release evidence](release-evidence.md).
+- [ ] Complete the video checks in the version-2 manual acceptance schema.
+  Include camera preview, calibrated ASIO synchronization, start/end A/V
+  offset, disconnect and encoder-failure handling, project save/reopen/relink,
+  note seeking, calibration overlay, and manual fingering evidence. Run and
+  record a matched 30-minute 1080p/60 long take where supported; report ASIO
+  gaps with video off versus on, recording drops, drift, CPU and memory. A CI
+  fake-source pass is not hardware acceptance.
 - [ ] Test optional-feature runtime dependencies on a machine without
   development tools or developer `PATH` entries. Record any packages users
   must install separately and verify failures are actionable.
@@ -164,3 +171,48 @@ For direct CPack archive verification, run
 `--expect-ffmpeg`, `--expect-model`, `--expect-webview2`, or
 `--expect-verovio` only for matching builds. FFmpeg's system runtime is still
 an external prerequisite even when the FFmpeg package smoke passes.
+
+### Local WebView2 and Verovio build
+
+The optional WebView2/Verovio build requires the WebView2 SDK and the pinned
+`verovio@6.3.0` npm package. CI downloads both for its `windows-webview2` job;
+locally, install Verovio under a stable directory so a temporary-folder cleanup
+does not invalidate the CMake cache:
+
+```powershell
+$verovioRoot = "$env:LOCALAPPDATA\transcribe-deps\verovio\6.3.0"
+npm install --prefix $verovioRoot --no-save verovio@6.3.0
+$verovioDist = Join-Path $verovioRoot "node_modules\verovio\dist"
+
+cmake -S . -B build-webview2 `
+  -DTRANSCRIBE_ENABLE_WEBVIEW2=ON `
+  -DTRANSCRIBE_ENABLE_VEROVIO=ON `
+  -DTRANSCRIBE_BUILD_TESTS=ON `
+  -DTRANSCRIBE_WEBVIEW2_SDK_ROOT="$env:LOCALAPPDATA\transcribe-deps\webview2\1.0.4258.31" `
+  -DTRANSCRIBE_VEROVIO_DIST_DIR="$verovioDist"
+cmake --build build-webview2 --config Release --parallel
+ctest --test-dir build-webview2 -C Release --output-on-failure
+```
+
+Obtain the WebView2 SDK as described by the `windows-webview2` CI job or use
+the SDK installation already documented for the local machine. To repair an
+existing build tree whose cached Verovio path is stale, rerun its original
+`cmake -S . -B <build-dir>` configuration and options, adding
+`-DTRANSCRIBE_VEROVIO_DIST_DIR="$verovioDist"`. CMake retains the other cached
+options; the corrected directory must contain `verovio-module.mjs`,
+`verovio.mjs`, and the package's `package.json` in the expected adjacent
+directories. Do not point the cache at a disposable CI runner or system temp
+directory for a persistent local build.
+
+The `windows-webview2-release` preset also needs the extracted SDK root.
+When changing the SDK used by an existing build tree, clear the cached SDK
+discovery results so CMake locates the header, loader, license, and notice
+again:
+
+```powershell
+cmake --preset windows-webview2-release `
+  "-DTRANSCRIBE_WEBVIEW2_SDK_ROOT=$env:LOCALAPPDATA\transcribe-deps\webview2\1.0.4258.31" `
+  -UWEBVIEW2_INCLUDE_DIR -UWEBVIEW2_LOADER_DLL `
+  -UWEBVIEW2_LICENSE_FILE -UWEBVIEW2_NOTICE_FILE
+cmake --build --preset windows-webview2-release --target transcriber-gui
+```

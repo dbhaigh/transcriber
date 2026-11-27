@@ -5,14 +5,20 @@
 namespace transcribe::live::bridge {
 namespace {
 
-constexpr std::array<std::string_view, 25> allowed_operations{
+constexpr std::array<std::string_view, 40> allowed_operations{
     "ready", "browse", "transcribe", "start-capture", "stop-capture",
     "export-edits", "play-original", "stop-playback", "cancel",
     "open-output", "accept-proposal", "live-edit", "refine-live",
     "apply-refinement", "discard-refinement", "undo-refinement",
     "audition-event", "new-project", "open-project", "save-project",
     "save-score-copy", "autosave-project", "discard-recovery",
-    "pause-analysis", "audition-source"};
+    "pause-analysis", "audition-source", "list-cameras", "start-preview",
+    "stop-preview", "relink-project-video", "detect-video-calibration",
+    "preview-video-calibration", "accept-video-calibration",
+    "discard-video-calibration", "nudge-video-clock", "undo-video-clock-nudge",
+    "save-fretboard-calibration", "clear-fretboard-calibration",
+    "save-visual-fingering-observation", "remove-visual-fingering-observation",
+    "set-visual-disagreement-cost"};
 
 bool revisioned_note_event(LiveEventKind kind) noexcept {
     switch (kind) {

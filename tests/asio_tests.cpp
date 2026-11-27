@@ -37,6 +37,16 @@ public:
     bool input_lost{};
 };
 
+class TimingProbe final : public AudioCaptureTimingObserver {
+public:
+    void observe(AudioCaptureTiming value) noexcept override {
+        timings[count++] = value;
+    }
+
+    std::array<AudioCaptureTiming, 8> timings{};
+    std::size_t count{};
+};
+
 } // namespace
 
 TEST_CASE("discontinuity storms coalesce bounded markers without losing the final timeline", "[asio][stress]") {
@@ -55,9 +65,52 @@ TEST_CASE("discontinuity storms coalesce bounded markers without losing the fina
     session.finish();
     REQUIRE(session.metrics().input_markers_coalesced > 0);
     REQUIRE(session.metrics().skipped_frames > 0);
-    REQUIRE(session.metrics().overloaded);
+    REQUIRE_FALSE(session.metrics().overloaded);
+    REQUIRE(session.metrics().overload_observed);
+    REQUIRE(session.metrics().loss_observed);
     REQUIRE(session.ingested_frames() == 2199);
     REQUIRE(session.metrics().gap_frames == 1099);
+}
+
+TEST_CASE("live overload is current pressure and take degradation remains persistent",
+          "[asio][live]") {
+    live::LiveOptions options;
+    options.format = {8000, 1};
+    options.threaded = false;
+    options.input_queue_blocks = 4;
+    options.max_block_frames = 1;
+
+    live::LiveTranscriptionSession clean(options);
+    REQUIRE(std::holds_alternative<std::monostate>(clean.start()));
+    clean.begin_input(0);
+    const std::array<float, 1> sample{};
+    REQUIRE(clean.push({options.format, 0, sample, {}, false}) ==
+            live::PushStatus::Accepted);
+    clean.pump();
+    clean.end_input(1);
+    clean.finish();
+    const auto clean_metrics = clean.metrics();
+    REQUIRE_FALSE(clean_metrics.overloaded);
+    REQUIRE_FALSE(clean_metrics.overload_observed);
+    REQUIRE_FALSE(clean_metrics.loss_observed);
+    REQUIRE(clean_metrics.degraded_reasons == 0);
+
+    live::LiveTranscriptionSession pressured(options);
+    REQUIRE(std::holds_alternative<std::monostate>(pressured.start()));
+    pressured.begin_input(0);
+    for (std::uint64_t frame = 0; frame < 3; ++frame) {
+        REQUIRE(pressured.push({options.format, frame, sample, {}, false}) ==
+                live::PushStatus::Accepted);
+    }
+    REQUIRE(pressured.metrics().overloaded);
+    REQUIRE(pressured.metrics().overload_observed);
+    pressured.pump();
+    const auto recovered_metrics = pressured.metrics();
+    REQUIRE_FALSE(recovered_metrics.overloaded);
+    REQUIRE(recovered_metrics.overload_observed);
+    REQUIRE_FALSE(recovered_metrics.loss_observed);
+    pressured.end_input(3);
+    pressured.finish();
 }
 
 TEST_CASE("declared input timelines retain leading and trailing missing frames", "[asio][callback]") {
@@ -249,6 +302,34 @@ TEST_CASE("callback transport preserves block metadata and marks overflow and dr
     REQUIRE(transport.missing_frames.load() == 4);
     REQUIRE(transport.overflows.load() == 1);
     REQUIRE(transport.delivered_frames.load() == 12);
+}
+
+TEST_CASE("callback transport reports timing only for accepted audio blocks",
+          "[asio][callback]") {
+    CallbackProbeSink sink;
+    TimingProbe observer;
+    detail::LiveCaptureTransport transport;
+    transport.session = &sink;
+    transport.format = {8000, 1};
+    transport.capacity = 32;
+    transport.timing_observer = &observer;
+    const std::array<float, 4> samples{.1f, .2f, .3f, .4f};
+
+    REQUIRE(transport.receive(samples.data(), samples.size(), false,
+                              std::chrono::seconds(1)) == 0);
+    sink.next_result = live::PushStatus::QueueFull;
+    REQUIRE(transport.receive(samples.data(), samples.size(), false,
+                              std::chrono::seconds(2)) == 0);
+    REQUIRE(transport.receive(nullptr, samples.size(), false,
+                              std::chrono::seconds(3)) == 0);
+    REQUIRE(transport.receive(samples.data(), samples.size(), false,
+                              std::chrono::seconds(4)) == 0);
+
+    REQUIRE(observer.count == 2);
+    REQUIRE(observer.timings[0].first_frame == 0);
+    REQUIRE(observer.timings[0].capture_time == std::chrono::seconds(1));
+    REQUIRE(observer.timings[1].first_frame == 12);
+    REQUIRE(observer.timings[1].capture_time == std::chrono::seconds(4));
 }
 
 TEST_CASE("100 callback producers race finish without retaining transport state", "[asio][stress]") {

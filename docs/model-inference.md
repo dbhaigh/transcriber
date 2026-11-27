@@ -18,6 +18,12 @@ see [Polyphonic activation and model adapters](polyphonic.md).
 The inspection and measurements below describe the original adapter baseline
 unless explicitly stated otherwise.
 
+Visual models use the separate `VisualAnalysisBackend` contract documented in
+[video synchronization and analysis](video.md). They require both optional
+video and ONNX support, a user-supplied model path, declared SHA-256,
+provenance and license, and an explicit landmark tensor contract. Audio `ModelBackend`
+tensor assumptions do not apply to camera inputs.
+
 ## Existing implementation (inspected before refactoring)
 
 The legacy entry points are `transcribe_monophonic` and `transcribe_with_onnx`

@@ -707,7 +707,7 @@ TEST_CASE("guitar tablature assigns simultaneous notes to different strings") {
     REQUIRE(tab.find("Estimated guitar tablature") != std::string::npos);
     REQUIRE(tab.find("A3") != std::string::npos);
     REQUIRE(tab.find("E4") != std::string::npos);
-    REQUIRE(tab.find("confidence") != std::string::npos);
+    REQUIRE(tab.find("raw pitch support") != std::string::npos);
 }
 
 TEST_CASE("overlapping guitar notes do not reuse a held string") {

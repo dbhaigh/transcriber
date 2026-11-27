@@ -269,6 +269,29 @@ same hardware-independent transports exercised by `[asio]` tests:
   events under one mutex. Live consumers similarly use paired event/resync
   publication; no callback exposes a partially mutated vector.
 
+The optional workstation path uses `LiveCaptureController` in
+`src/live_capture_controller.cpp`. It owns live-session configuration,
+capture/stop/cancel coordination, edit-transaction validation, event draining,
+and live-result construction without depending on Win32 or WebView2. The
+WebView2 host supplies non-blocking notification/status callbacks, an edit
+queue adapter, preview marshalling, and the production ASIO capture producer.
+The controller accepts an injected capture producer so lifecycle, edit rollback,
+and analysis-failure behavior can be tested without an audio device. This
+separation does not change the UI bridge or make ASIO hardware claims.
+
+The controller can coordinate an optional `VideoCaptureSource` and
+`VideoRecorder`. It opens the camera before ASIO, starts recording from the
+ASIO stream-open notification, and finalizes audio before flushing video. A
+required-video preparation/start failure prevents audio recording; with
+optional video, the audio leg continues while capture status and the take are
+marked degraded. Accepted ASIO block frame/time pairs pass through a bounded,
+lock-free observer handoff, never a lock or allocation in the callback. The
+recorder worker pairs those observations with video arrival/presentation times
+and reports per-segment `ArrivalTimeEstimate` mappings and residuals. They are
+not calibrated mappings. Video health is included in `LiveMetrics` and
+live-bridge protocol version 3. Saving the project attaches the recorded
+`ProjectVideo` metadata and uses the project video-copy API.
+
 ## Latency definitions (`LiveMetrics`)
 
 | Metric | Definition |
@@ -288,6 +311,15 @@ sample count. `input_queue_depth`, `event_queue_depth` and
 barriers); high-water marks remain separate. `sequence_gaps`, `gap_frames`,
 `frames_refused`, `skipped_frames` and overload counts distinguish sequence loss,
 known sample loss, admission pressure and deliberate analysis skipping.
+`overloaded` is a current queue/lag snapshot and may clear after recovery.
+`overload_observed` remains true if a queue high-water mark or analysis-lag
+threshold was reached during the take. `loss_observed` and `degraded_reasons`
+persistently report refused/rejected input, gaps, skipped analysis, dropped
+events, coalesced markers, truncated recording, model errors, and refused note
+tracking. Queue pressure alone sets `overload_observed` but not `loss_observed`.
+The live event-batch payload uses protocol version 3 for these additions;
+workstation status messages and capture commands retain their separate
+version 1 contract.
 
 ### Explicit latency budget and targets
 

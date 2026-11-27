@@ -11,7 +11,8 @@
       candidate.tabIndex = selected ? 0 : -1;
       document.getElementById(candidate.getAttribute("aria-controls")).hidden = !selected;
     });
-    noteLegend.hidden = view === "waveform" || view === "spectrogram";
+    noteLegend.hidden = view === "waveform" || view === "spectrogram" ||
+      view === "camera-preview" || view === "video-review";
     notationZoom.hidden = view !== "standard-notation" && view !== "guitar-tablature";
     if (focus) tab.focus();
     window.dispatchEvent(new Event("resize"));

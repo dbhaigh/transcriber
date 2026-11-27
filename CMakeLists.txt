@@ -10,6 +10,8 @@ set(ONNXRUNTIME_ROOT "" CACHE PATH "ONNX Runtime installation root")
 set(TRANSCRIBE_DIRECTML_SDK_ROOT "" CACHE PATH
     "Root of the DirectML SDK containing DirectML.h")
 option(TRANSCRIBE_ENABLE_FFMPEG "Enable FFmpeg decoding for compressed audio formats" OFF)
+option(TRANSCRIBE_ENABLE_VIDEO
+    "Enable Windows Media Foundation video capture and recording" OFF)
 option(TRANSCRIBE_ENABLE_WEBVIEW2 "Build the WebView2 workstation GUI" OFF)
 option(TRANSCRIBE_ENABLE_VEROVIO "Enable offline Verovio engraving in the WebView2 GUI" OFF)
 set(TRANSCRIBE_VEROVIO_DIST_DIR "" CACHE PATH
@@ -77,6 +79,9 @@ endfunction()
 if(TRANSCRIBE_ENABLE_WEBVIEW2 AND NOT WIN32)
     message(FATAL_ERROR "The WebView2 GUI is supported only on Windows.")
 endif()
+if(TRANSCRIBE_ENABLE_VIDEO AND NOT WIN32)
+    message(FATAL_ERROR "Media Foundation video capture is supported only on Windows.")
+endif()
 if(TRANSCRIBE_ENABLE_VEROVIO)
     if(NOT WIN32 OR NOT TRANSCRIBE_ENABLE_WEBVIEW2)
         message(FATAL_ERROR
@@ -87,7 +92,12 @@ if(TRANSCRIBE_ENABLE_VEROVIO)
     if(NOT EXISTS "${_verovio_package_dir}/package.json")
         message(FATAL_ERROR
             "Verovio package metadata is missing beside "
-            "${TRANSCRIBE_VEROVIO_DIST_DIR}. Use the dist directory from verovio@6.3.0.")
+            "TRANSCRIBE_VEROVIO_DIST_DIR='${TRANSCRIBE_VEROVIO_DIST_DIR}'. "
+            "Install verovio@6.3.0 into a stable directory with "
+            "'npm install --prefix <verovio-root> --no-save verovio@6.3.0', "
+            "then configure with "
+            "-DTRANSCRIBE_VEROVIO_DIST_DIR=<verovio-root>/node_modules/verovio/dist. "
+            "For an existing build tree, rerun CMake with that -D option.")
     endif()
     file(READ "${_verovio_package_dir}/package.json" _verovio_package_json)
     string(JSON _verovio_version ERROR_VARIABLE _verovio_version_error
@@ -136,7 +146,14 @@ add_library(transcriber_core STATIC
     src/fingering.cpp
     src/live.cpp
     src/live_bridge.cpp
+    src/live_capture_controller.cpp
     src/live_document.cpp
+    src/live_fingering.cpp
+    src/media_sync.cpp
+    src/video_capture.cpp
+    src/video_capture_fake.cpp
+    src/visual_analysis.cpp
+    src/video_recorder.cpp
     src/musicxml.cpp
     src/guitar_tab.cpp
     src/guitar_analysis.cpp
@@ -157,7 +174,8 @@ target_compile_definitions(transcriber PRIVATE
     TRANSCRIBE_VERSION="${PROJECT_VERSION}")
 
 if(WIN32 AND TRANSCRIBE_ENABLE_WEBVIEW2)
-    add_library(transcriber_gui_backend STATIC src/gui_transcription.cpp)
+    add_library(transcriber_gui_backend STATIC
+        src/gui_transcription.cpp)
     target_link_libraries(transcriber_gui_backend PUBLIC transcriber_core)
     target_compile_features(transcriber_gui_backend PUBLIC cxx_std_20)
     transcriber_apply_warnings(transcriber_gui_backend)
@@ -227,7 +245,10 @@ if(WIN32 AND TRANSCRIBE_ENABLE_WEBVIEW2)
             "Microsoft.Web.WebView2 NuGet package.")
     endif()
 
-    add_executable(transcriber-gui WIN32 src/gui_webview.cpp)
+    add_executable(transcriber-gui WIN32
+        src/gui_webview.cpp
+        src/project_video_resource.cpp
+        src/project_video_stream.cpp)
     target_include_directories(transcriber-gui SYSTEM PRIVATE "${WEBVIEW2_INCLUDE_DIR}")
     target_compile_definitions(transcriber-gui PRIVATE TRANSCRIBE_ENABLE_WEBVIEW2=1)
     set_property(SOURCE src/gui_webview.cpp APPEND PROPERTY OBJECT_DEPENDS
@@ -235,14 +256,16 @@ if(WIN32 AND TRANSCRIBE_ENABLE_WEBVIEW2)
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/styles.css"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/timeline.js"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/display-tabs.js"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/video-review.js"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/workspace.js"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/app.js"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/editor.js"
+        "${CMAKE_CURRENT_SOURCE_DIR}/ui/video-review.js"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/notation.js"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/notation-worker.js"
         "${CMAKE_CURRENT_SOURCE_DIR}/ui/notation-fixtures.html")
     target_link_libraries(transcriber-gui PRIVATE transcriber_gui_backend
-        comdlg32 user32 gdi32 shell32 ole32 winmm)
+        comdlg32 user32 gdi32 shell32 shlwapi ole32 winmm windowscodecs)
     add_custom_command(TARGET transcriber-gui POST_BUILD
         COMMAND ${CMAKE_COMMAND} -E copy_if_different
             "${WEBVIEW2_LOADER_DLL}" "$<TARGET_FILE_DIR:transcriber-gui>/WebView2Loader.dll"
@@ -321,6 +344,16 @@ if(TRANSCRIBE_ENABLE_ASIO)
     target_compile_definitions(transcriber_core PUBLIC TRANSCRIBE_ENABLE_ASIO=1)
 endif()
 
+if(TRANSCRIBE_ENABLE_VIDEO)
+    target_sources(transcriber_core PRIVATE
+        src/video_capture_mf.cpp
+        src/video_recorder_mf.cpp)
+    target_link_libraries(transcriber_core PUBLIC
+        mfplat mf mfreadwrite mfuuid ole32)
+    target_compile_definitions(transcriber_core PUBLIC
+        TRANSCRIBE_ENABLE_VIDEO=1)
+endif()
+
 if(TRANSCRIBE_ENABLE_ONNX)
     find_path(ONNXRUNTIME_INCLUDE_DIR onnxruntime_cxx_api.h
         HINTS "${ONNXRUNTIME_ROOT}" ENV ONNXRUNTIME_ROOT
@@ -366,6 +399,11 @@ if(TRANSCRIBE_ENABLE_ONNX)
     endif()
 endif()
 
+if(TRANSCRIBE_ENABLE_VIDEO AND TRANSCRIBE_ENABLE_ONNX)
+    target_sources(transcriber_core PRIVATE src/visual_analysis_onnx.cpp)
+    target_link_libraries(transcriber_core PUBLIC bcrypt)
+endif()
+
 if(TRANSCRIBE_ENABLE_FFMPEG)
     find_package(PkgConfig REQUIRED)
     pkg_check_modules(FFMPEG REQUIRED IMPORTED_TARGET
@@ -406,6 +444,10 @@ if(TRANSCRIBE_BUILD_TESTS)
         GIT_REPOSITORY https://github.com/catchorg/Catch2.git
         GIT_TAG v3.7.1
         GIT_SHALLOW TRUE)
+    # Catch2 must share the tests' language level; MSVC otherwise builds it as
+    # C++14 and omits StringMaker<std::string_view>, which the C++20 tests use.
+    set(CMAKE_CXX_STANDARD 20)
+    set(CMAKE_CXX_STANDARD_REQUIRED ON)
     FetchContent_MakeAvailable(Catch2)
     enable_testing()
     add_executable(transcriber-tests
@@ -419,10 +461,22 @@ if(TRANSCRIBE_BUILD_TESTS)
         tests/interpretation_tests.cpp)
     target_sources(transcriber-tests PRIVATE
         tests/fingering_tests.cpp tests/score_tests.cpp tests/review_tests.cpp
-        tests/project_tests.cpp)
+        tests/project_tests.cpp tests/media_sync_tests.cpp
+        tests/project_video_resource_tests.cpp src/project_video_resource.cpp
+        tests/visual_analysis_tests.cpp
+        tests/video_capture_tests.cpp tests/video_recorder_tests.cpp
+        tests/live_capture_controller_tests.cpp)
+    target_include_directories(transcriber-tests PRIVATE src)
     target_sources(transcriber-tests PRIVATE tests/preprocessing_tests.cpp)
     target_sources(transcriber-tests PRIVATE tests/asio_tests.cpp)
+    if(WIN32)
+        target_sources(transcriber-tests PRIVATE src/project_video_stream.cpp)
+        target_link_libraries(transcriber-tests PRIVATE shlwapi ole32)
+    endif()
     target_link_libraries(transcriber-tests PRIVATE transcriber_core Catch2::Catch2WithMain)
+    if(TARGET transcriber_gui_backend)
+        target_link_libraries(transcriber-tests PRIVATE transcriber_gui_backend)
+    endif()
     target_compile_features(transcriber-tests PRIVATE cxx_std_20)
     if(TRANSCRIBE_ENABLE_ONNX)
         file(TO_CMAKE_PATH
@@ -456,6 +510,21 @@ if(TRANSCRIBE_BUILD_TESTS)
 
     find_package(Python3 COMPONENTS Interpreter QUIET)
     if(Python3_Interpreter_FOUND)
+        if(WIN32 AND TRANSCRIBE_ENABLE_VIDEO AND TRANSCRIBE_ENABLE_WEBVIEW2)
+            add_executable(transcriber-calibration-fixture
+                tests/video_calibration_fixture.cpp)
+            target_link_libraries(transcriber-calibration-fixture PRIVATE transcriber_core)
+            target_compile_features(transcriber-calibration-fixture PRIVATE cxx_std_20)
+            transcriber_apply_warnings(transcriber-calibration-fixture)
+            transcriber_apply_sanitizers(transcriber-calibration-fixture)
+            add_test(NAME video_calibration_actual_host
+                COMMAND "${Python3_EXECUTABLE}"
+                    "${CMAKE_CURRENT_SOURCE_DIR}/tests/video_calibration_host.py"
+                    "$<TARGET_FILE:transcriber-gui>"
+                    "$<TARGET_FILE:transcriber-calibration-fixture>")
+            set_tests_properties(video_calibration_actual_host PROPERTIES
+                LABELS "ui;video;optional" TIMEOUT 180 SKIP_RETURN_CODE 77)
+        endif()
         add_test(NAME interpretation_semantics
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/interpretation_semantics.py"
                 "$<TARGET_FILE:transcriber-notation>"
@@ -493,6 +562,11 @@ if(TRANSCRIBE_BUILD_TESTS)
                 "$<TARGET_FILE:transcriber-evaluate>"
                 "${CMAKE_CURRENT_BINARY_DIR}/evaluation-build-$<CONFIG>.json"
                 "$<TARGET_FILE:transcriber-performance>")
+        add_test(NAME visual_fingering_evaluation
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/visual_fingering_evaluation_tests.py")
+        set_tests_properties(visual_fingering_evaluation PROPERTIES
+            LABELS "evaluation;visual" TIMEOUT 30)
         add_test(NAME synthetic_evaluation
             COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/python/evaluate.py"
                 --runner "$<TARGET_FILE:transcriber-evaluate>"

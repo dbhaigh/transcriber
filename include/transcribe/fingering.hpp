@@ -1,6 +1,7 @@
 #pragma once
 
 #include "transcribe/transcriber.hpp"
+#include "transcribe/visual_fingering.hpp"
 
 #include <array>
 #include <cstddef>
@@ -52,6 +53,8 @@ struct FingeringOptions {
     double string_crossing_cost{0.0};
     double awkward_transition_cost{0.0};
     double unresolved_note_cost{1000.0};
+    double visual_disagreement_cost{};
+    std::vector<IndexedVisualFingeringObservation> visual_observations;
     int maximum_fretting_fingers{4};
     std::size_t beam_width{64};
     std::size_t local_solution_limit{64};
@@ -76,6 +79,7 @@ struct FingeringCostComponents {
     double repeated_strings{};
     double string_crossings{};
     double awkward_transitions{};
+    double visual_disagreement{};
 
     double total() const;
 };
@@ -95,6 +99,8 @@ struct FingeringNoteResult {
     std::vector<FingeringCandidate> candidates;
     // All pitch-compatible positions, including those not reached by the sequence beam.
     std::vector<GuitarTabPosition> playable_positions;
+    std::vector<VisualFingeringObservation> visual_observations;
+    std::vector<RejectedVisualFingeringCandidate> rejected_visual_candidates;
     std::string explanation;
     bool performed_position_unknown{true};
     std::optional<double> calibrated_fingering_confidence;

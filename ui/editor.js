@@ -56,6 +56,7 @@
   let currentMetadata = {};
   let currentProjectSettings = null;
   let currentTuningOverride = null;
+  let visualObservationsByNote = new Map();
   let projectActive = false;
   let scoreId = "";
   let scoreRevision = 0;
@@ -967,6 +968,9 @@
 
   function renderSelected() {
     const note = notes[selectedIndex];
+    window.dispatchEvent(new CustomEvent("transcribe:selected-note", {
+      detail: { id: note?.id || "", note: note || null },
+    }));
     document.querySelectorAll(".note-row").forEach((row) => {
       row.classList.toggle("selected", Number(row.dataset.index) === selectedIndex);
     });
@@ -1090,11 +1094,14 @@
       container.appendChild(suggestion);
     });
     const fingeringContainer = $("fingering-alternatives");
+    const visualContainer = $("visual-fingering-observations");
     fingeringContainer.replaceChildren();
+    visualContainer.replaceChildren();
     $("fingering-note").textContent = noteName(note.midi);
     const uncertainty = document.createElement("span");
-    uncertainty.textContent =
-      "Suggested positions, not detected strings. Fingering costs are not calibrated confidence.";
+    uncertainty.textContent = position.performedPositionUnknown === false
+      ? "A unique compatible manual visual observation records the performed position; this evidence remains separate from the score assignment."
+      : "Suggested positions, not detected strings. Fingering costs are not calibrated confidence.";
     fingeringContainer.appendChild(uncertainty);
     if (fingeringSearchTruncated) {
       const warning = document.createElement("span");
@@ -1161,6 +1168,96 @@
         updateHistoryButtons();
       });
       fingeringContainer.appendChild(suggestion);
+    });
+    const observations = visualObservationsByNote.get(note.id) || [];
+    if (!observations.length) {
+      const empty = document.createElement("li");
+      empty.textContent = "No saved visual observations for this note.";
+      visualContainer.appendChild(empty);
+    }
+    observations.forEach((observation) => {
+      const row = document.createElement("li");
+      const frame = document.createElement("button");
+      frame.type = "button";
+      frame.className = "alternative-pitch";
+      frame.textContent =
+        `${observation.state} · ${observation.source} · video frame ${observation.first_frame}` +
+        (observation.last_frame !== observation.first_frame
+          ? `–${observation.last_frame}` : "");
+      frame.title = "Review this observation at its corresponding video frame.";
+      frame.addEventListener("click", () => {
+        window.dispatchEvent(new CustomEvent("transcribe:visual-observation-seek", {
+          detail: {
+            video_id: observation.video_id,
+            epoch: observation.epoch,
+            frame: observation.first_frame,
+          },
+        }));
+      });
+      row.appendChild(frame);
+      if (observation.state === "visible") {
+        (observation.candidates || []).forEach((candidate) => {
+          const button = document.createElement("button");
+          button.type = "button";
+          button.className = "alternative-pitch";
+          const candidatePitch = currentTuning()[candidate.string - 1] +
+            currentCapo() + candidate.fret;
+          const compatible = Number.isInteger(candidate.string) &&
+            candidate.string >= 1 && candidate.string <= currentTuning().length &&
+            Number.isInteger(candidate.fret) && candidate.fret >= 0 &&
+            candidatePitch === note.midi;
+          button.textContent = compatible
+            ? `Accept S${candidate.string} · F${candidate.fret}`
+            : `Rejected S${candidate.string} · F${candidate.fret} · audio pitch mismatch`;
+          if (Number.isFinite(candidate.raw_score)) {
+            button.title = `Raw visual score ${candidate.raw_score}; not a probability.`;
+          }
+          button.disabled = !compatible || (transcriptionBusy && !liveCaptureActive);
+          button.addEventListener("click", () => {
+            if (!compatible || (transcriptionBusy && !liveCaptureActive)) return;
+            if (notes.some((other, index) => index !== selectedIndex &&
+                tabPositions[index]?.string === candidate.string &&
+                other.start < note.start + note.duration &&
+                note.start < other.start + other.duration)) {
+              $("edit-instructions").textContent =
+                "That string is occupied by another note; the visual position was not applied.";
+              return;
+            }
+            saveSnapshot();
+            redoHistory = [];
+            tabPositions[selectedIndex] = {
+              ...position,
+              noteIndex: selectedIndex,
+              string: candidate.string,
+              fret: candidate.fret,
+              manual: true,
+              correctionRejected: false,
+            };
+            renderSelected();
+            drawAll();
+            markEdited();
+            updateHistoryButtons();
+          });
+          row.appendChild(button);
+        });
+      }
+      const remove = document.createElement("button");
+      remove.type = "button";
+      remove.className = "button button-quiet";
+      remove.textContent = "Remove observation";
+      remove.disabled = transcriptionBusy && !liveCaptureActive;
+      remove.addEventListener("click", () => {
+        if (remove.disabled) return;
+        window.dispatchEvent(new CustomEvent(
+          "transcribe:video-calibration-action", {
+            detail: {
+              action: "remove-visual-fingering-observation",
+              fields: { id: observation.id },
+            },
+          }));
+      });
+      row.appendChild(remove);
+      visualContainer.appendChild(row);
     });
     if (phraseFingeringSignature === fingeringSignature()) {
       phraseFingerings.forEach((alternative, rank) => {
@@ -1744,6 +1841,10 @@
       }
       return note;
     });
+    const noteIds = new Set(notes.map((note) => note.id).filter(Boolean));
+    for (const noteId of visualObservationsByNote.keys()) {
+      if (!noteIds.has(noteId)) visualObservationsByNote.delete(noteId);
+    }
     tabPositions = notes.map((note) => {
       const prior = previousPositions.get(note.id) ||
         liveCaptureSavedPositions?.get(note.id);
@@ -1804,6 +1905,7 @@
       string: item.string,
       fret: item.fret,
       manual: Boolean(item.manual),
+      performedPositionUnknown: item.performed_position_unknown !== false,
       explanation: item.explanation || "",
       suggestedFinger: item.suggested_finger,
       ambiguous: Boolean(item.ambiguous),
@@ -2024,6 +2126,9 @@
     $("stop-playback").disabled = false;
     $("play-midi").textContent = "Ⅱ";
     $("play-midi").title = "Pause score playback (Space)";
+    window.dispatchEvent(new CustomEvent("transcribe:playback-start", {
+      detail: { mode: "midi", seconds: fromTime },
+    }));
     drawPlaybackFrame();
   }
 
@@ -2038,6 +2143,9 @@
     playbackMode = "";
     cancelAnimationFrame(playbackFrame);
     window.dispatchEvent(new CustomEvent("transcribe:playback-time", {
+      detail: pausedAt,
+    }));
+    window.dispatchEvent(new CustomEvent("transcribe:playback-paused", {
       detail: pausedAt,
     }));
     $("play-midi").textContent = "▶";
@@ -2069,6 +2177,9 @@
     $("play-midi").textContent = "▶";
     $("play-midi").title = "Play or pause the score (Space)";
     send("play-original", { token: String(playbackGeneration) });
+    window.dispatchEvent(new CustomEvent("transcribe:playback-start", {
+      detail: { mode: "original", seconds: 0 },
+    }));
     drawPlaybackFrame();
   }
 
@@ -2354,6 +2465,20 @@
   });
   window.addEventListener("transcribe:project-active", (event) => {
     projectActive = Boolean(event.detail?.active);
+    if (!projectActive) {
+      visualObservationsByNote.clear();
+      renderSelected();
+    }
+  });
+  window.addEventListener("transcribe:project-observations", (event) => {
+    visualObservationsByNote = new Map();
+    for (const observation of Array.isArray(event.detail) ? event.detail : []) {
+      if (!observation?.note_id) continue;
+      const entries = visualObservationsByNote.get(observation.note_id) || [];
+      entries.push(observation);
+      visualObservationsByNote.set(observation.note_id, entries);
+    }
+    renderSelected();
   });
   window.addEventListener("transcribe:project-settings", (event) => {
     currentProjectSettings = event.detail || null;

@@ -22,7 +22,11 @@
       window.addEventListener("unhandledrejection", event => window.__errors.push(String(event.reason)));
       window.chrome = {webview: {
         postMessage(message) { window.__messages.push(message); },
-        addEventListener(type, callback) { window.__host = callback; }
+        addEventListener(type, callback) {
+          if (type === "message") window.__host = callback;
+          else if (type === "sharedbufferreceived") window.__sharedBufferHost = callback;
+        },
+        releaseBuffer() {}
       }};
     <\/script>`;
     const frame = document.getElementById("studio");

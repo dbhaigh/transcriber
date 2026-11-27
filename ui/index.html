@@ -195,6 +195,44 @@
           <p id="input-device-label" class="field-hint" role="status">
             Device formats will be listed when ASIO is available.
           </p>
+          <section class="camera-setup" aria-labelledby="camera-setup-heading">
+            <h2 id="camera-setup-heading">Camera setup</h2>
+            <label class="field-label" for="camera-device">Camera</label>
+            <select id="camera-device" aria-label="Video camera" disabled>
+              <option value="">Detecting cameras…</option>
+            </select>
+            <label class="field-label" for="camera-format">Capture format</label>
+            <select id="camera-format" aria-label="Camera capture format" disabled>
+              <option value="">No camera format available</option>
+            </select>
+            <label class="check-row" for="video-enabled">
+              <input id="video-enabled" type="checkbox" disabled>
+              <span class="check-custom" aria-hidden="true"></span>
+              <span>Record video with take</span>
+            </label>
+            <label class="check-row" for="require-video">
+              <input id="require-video" type="checkbox" disabled>
+              <span class="check-custom" aria-hidden="true"></span>
+              <span>Require video (fail take if unavailable)</span>
+            </label>
+            <p class="field-hint">For later A/V calibration, tap the guitar body
+              or strum muted strings three times in view at the start of the take,
+              and optionally repeat near the end.</p>
+            <label class="field-label" for="video-path">Video recording</label>
+            <div class="path-row">
+              <input id="video-path" autocomplete="off" spellcheck="false"
+                     placeholder="Choose an MP4 destination">
+              <button id="video-path-browse" class="button button-secondary browse-button"
+                      type="button" data-field="video">Browse</button>
+            </div>
+            <p id="camera-setup-status" class="field-hint" role="status">
+              Camera capture is unavailable in this build.
+            </p>
+            <button id="camera-preview-toggle" class="button button-secondary" type="button"
+                    aria-pressed="false" disabled>
+              Start camera preview
+            </button>
+          </section>
           <label class="field-label" for="capture-seconds">Capture duration</label>
           <div class="duration-row">
             <input id="capture-seconds" type="number" min="0.1" max="300" step="0.5" value="10">
@@ -462,6 +500,12 @@
           <button id="view-tab-guitar-tablature" class="display-tab" type="button" role="tab"
                   aria-controls="view-guitar-tablature" aria-selected="false" tabindex="-1"
                   data-display-tab="guitar-tablature">Guitar tablature</button>
+          <button id="view-tab-camera-preview" class="display-tab" type="button" role="tab"
+                  aria-controls="view-camera-preview" aria-selected="false" tabindex="-1"
+                  data-display-tab="camera-preview">Camera preview</button>
+          <button id="view-tab-video-review" class="display-tab" type="button" role="tab"
+                  aria-controls="view-video-review" aria-selected="false" tabindex="-1"
+                  data-display-tab="video-review">Take video</button>
         </div>
 
         <section id="view-waveform" class="display-pane timeline-panel" role="tabpanel"
@@ -527,6 +571,191 @@
               <span id="tab-tuning-label">Standard E</span></div>
             <canvas id="tab-view" tabindex="0" aria-label="Editable guitar tablature. Left and right select notes; up and down edit pitch."></canvas>
           </section>
+
+          <section id="view-camera-preview" class="display-pane" role="tabpanel"
+                   aria-labelledby="view-tab-camera-preview" tabindex="0" hidden>
+            <div class="visual-panel camera-preview-panel">
+              <div class="visual-label"><span>CAMERA PREVIEW</span>
+                <span id="camera-preview-transport">Preview stopped</span></div>
+              <canvas id="camera-preview-canvas" aria-label="Live camera preview of the performance"></canvas>
+              <p id="camera-preview-status" class="field-hint" role="status">
+                Select a camera and start preview to frame the instrument.
+              </p>
+            </div>
+          </section>
+
+          <section id="view-video-review" class="display-pane" role="tabpanel"
+                   aria-labelledby="view-tab-video-review" tabindex="0" hidden>
+            <div class="visual-panel video-review-panel">
+              <div class="visual-label"><span>RECORDED TAKE</span>
+                <label for="video-review-source">Camera
+                  <select id="video-review-source" aria-label="Recorded video camera" disabled>
+                    <option value="">No project video</option>
+                  </select>
+                </label>
+              </div>
+              <div id="video-review-stage" hidden>
+                <video id="video-review-player" playsinline muted preload="metadata"
+                       aria-label="Recorded guitar performance video"></video>
+                <svg id="fretboard-overlay" viewBox="0 0 1000 1000"
+                     preserveAspectRatio="none" role="group"
+                     aria-label="Perspective fretboard calibration overlay"></svg>
+              </div>
+              <p id="video-review-empty" class="field-hint" role="status" aria-live="polite">
+                Open a project containing a video recording to review the take.
+              </p>
+              <div class="video-review-controls" role="group" aria-label="Video review controls">
+                <button id="video-frame-back" class="button button-quiet" type="button"
+                        aria-label="Step video back one frame" disabled>‹ Frame</button>
+                <button id="video-frame-forward" class="button button-quiet" type="button"
+                        aria-label="Step video forward one frame" disabled>Frame ›</button>
+                <label for="video-review-rate">Slow motion</label>
+                <select id="video-review-rate" aria-label="Video-only slow-motion speed">
+                  <option value="0.5">0.5×</option>
+                  <option value="0.25">0.25×</option>
+                </select>
+                <button id="video-slow-motion" class="button button-secondary" type="button" disabled>
+                  Play slow motion
+                </button>
+                <button id="video-review-relink" class="button button-secondary" type="button" hidden>
+                  Locate video
+                </button>
+              </div>
+              <p id="video-review-status" class="field-hint" role="status" aria-live="polite">
+                Video follows the audio/score playback cursor; selecting a note seeks to its onset.
+              </p>
+              <details id="video-calibration" class="video-calibration">
+                <summary>Calibrate audio/video synchronization</summary>
+                <p class="field-hint">
+                  During recording, tap the guitar body or strum muted strings three times
+                  in view at the start, and optionally three times near the end.
+                  Detect the audio candidates, then select each candidate and mark the
+                  matching visible video frame. Use the frame slider and frame-step buttons;
+                  video review does not move the audio or score.
+                </p>
+                <div class="video-calibration-controls">
+                  <button id="video-calibration-detect" class="button button-secondary" type="button" disabled>
+                    Detect audio taps
+                  </button>
+                  <label for="video-calibration-onset">Audio onset candidate</label>
+                  <select id="video-calibration-onset" disabled>
+                    <option value="">Detect audio taps first</option>
+                  </select>
+                </div>
+                <label for="video-calibration-frame">Find the matching video frame</label>
+                <input id="video-calibration-frame" type="range" min="0" max="0" step="1" value="0" disabled>
+                <output id="video-calibration-frame-label" for="video-calibration-frame">No frame selected</output>
+                <div class="video-calibration-controls">
+                  <button id="video-calibration-mark" class="button button-secondary" type="button" disabled>
+                    Pair with visible frame
+                  </button>
+                  <button id="video-calibration-remove" class="button button-quiet" type="button" disabled>
+                    Remove last pair
+                  </button>
+                  <button id="video-calibration-fit" class="button button-secondary" type="button" disabled>
+                    Preview fit
+                  </button>
+                </div>
+                <p id="video-calibration-status" class="field-hint" role="status" aria-live="polite">
+                  Calibration requires the original audio and a visible project video.
+                </p>
+                <ol id="video-calibration-pairs" aria-label="Marked calibration pairs"></ol>
+                <p id="video-calibration-saved" class="field-hint"></p>
+                <ol id="video-calibration-saved-pairs" aria-label="Saved calibration pairs"></ol>
+                <div id="video-calibration-preview" hidden>
+                  <p id="video-calibration-result" role="status"></p>
+                  <ol id="video-calibration-residuals" aria-label="Calibration pair residuals"></ol>
+                  <div class="video-calibration-controls">
+                    <button id="video-calibration-accept" class="button button-secondary" type="button">
+                      Accept calibration
+                    </button>
+                    <button id="video-calibration-reject" class="button button-quiet" type="button">
+                      Reject calibration
+                    </button>
+                  </div>
+                </div>
+                <div class="video-calibration-controls">
+                  <label for="video-clock-nudge">Offset nudge (ms)</label>
+                  <input id="video-clock-nudge" type="number" min="0.1" max="10000" step="0.1" value="10">
+                  <button id="video-clock-earlier" class="button button-quiet" type="button" disabled>− Nudge</button>
+                  <button id="video-clock-later" class="button button-quiet" type="button" disabled>+ Nudge</button>
+                  <button id="video-clock-undo" class="button button-quiet" type="button" disabled>Undo nudge</button>
+                </div>
+                <p class="field-hint">Nudges adjust only the selected segment's clock mapping.
+                  Save the project to keep calibration or an adjustment.</p>
+              </details>
+              <details id="fretboard-calibration" class="video-calibration">
+                <summary>Calibrate fretboard geometry</summary>
+                <p class="field-hint">
+                  Pause on a clear frame with the fretboard unobstructed. Mark the bass
+                  and treble edges at the nut, then the treble and bass edges at the
+                  reference fret. The overlay estimates equal-tempered fret positions
+                  between those anchors. This is a manual, single-frame geometric guide;
+                  it does not track a moving guitar or identify notes.
+                </p>
+                <div class="video-calibration-controls">
+                  <label for="fretboard-reference-fret">Reference fret</label>
+                  <input id="fretboard-reference-fret" type="number" min="1" max="24"
+                         step="1" value="12">
+                  <label for="fretboard-string-count">Strings</label>
+                  <input id="fretboard-string-count" type="number" min="2" max="12"
+                         step="1" value="6">
+                  <button id="fretboard-mark-corners" class="button button-secondary"
+                          type="button" disabled>Mark or edit four corners</button>
+                  <button id="fretboard-save" class="button button-secondary"
+                          type="button" disabled>Save geometry</button>
+                  <button id="fretboard-clear" class="button button-quiet"
+                          type="button" disabled>Clear geometry</button>
+                </div>
+                <p id="fretboard-calibration-status" class="field-hint" role="status"
+                   aria-live="polite">
+                  Select a decoded, paused frame in a project video to calibrate the fretboard.
+                </p>
+                <fieldset class="fretboard-coordinate-fields">
+                  <legend>Corner coordinates (normalized 0–1)</legend>
+                  <label for="fretboard-nut-bass-x">Nut bass edge X</label>
+                  <input id="fretboard-nut-bass-x" type="number" min="0" max="1" step="0.001" disabled>
+                  <label for="fretboard-nut-bass-y">Y</label>
+                  <input id="fretboard-nut-bass-y" type="number" min="0" max="1" step="0.001" disabled>
+                  <label for="fretboard-nut-treble-x">Nut treble edge X</label>
+                  <input id="fretboard-nut-treble-x" type="number" min="0" max="1" step="0.001" disabled>
+                  <label for="fretboard-nut-treble-y">Y</label>
+                  <input id="fretboard-nut-treble-y" type="number" min="0" max="1" step="0.001" disabled>
+                  <label for="fretboard-reference-treble-x">Reference fret treble edge X</label>
+                  <input id="fretboard-reference-treble-x" type="number" min="0" max="1" step="0.001" disabled>
+                  <label for="fretboard-reference-treble-y">Y</label>
+                  <input id="fretboard-reference-treble-y" type="number" min="0" max="1" step="0.001" disabled>
+                  <label for="fretboard-reference-bass-x">Reference fret bass edge X</label>
+                  <input id="fretboard-reference-bass-x" type="number" min="0" max="1" step="0.001" disabled>
+                  <label for="fretboard-reference-bass-y">Y</label>
+                  <input id="fretboard-reference-bass-y" type="number" min="0" max="1" step="0.001" disabled>
+                </fieldset>
+                <ol id="fretboard-calibration-points"
+                    aria-label="Fretboard calibration corner points"></ol>
+                <fieldset class="visual-observation-entry">
+                  <legend>Manual fingering observation</legend>
+                  <p class="field-hint">Link a selected score note to this decoded frame.
+                    Observations are review evidence only and never edit tablature.</p>
+                  <label for="visual-observation-state">What is visible?</label>
+                  <select id="visual-observation-state">
+                    <option value="visible">Position visible</option>
+                    <option value="occluded">Hand or object occludes position</option>
+                    <option value="unknown">Unable to determine</option>
+                  </select>
+                  <label for="visual-observation-string">String</label>
+                  <input id="visual-observation-string" type="number" min="1" max="12"
+                         step="1" value="1">
+                  <label for="visual-observation-fret">Fret</label>
+                  <input id="visual-observation-fret" type="number" min="0" max="36"
+                         step="1" value="0">
+                  <button id="save-visual-observation" class="button button-secondary"
+                          type="button" disabled>Save observation for selected note</button>
+                  <p id="visual-observation-status" class="field-hint" role="status"
+                     aria-live="polite">Select a score note and pause on a decoded frame.</p>
+                </fieldset>
+              </details>
+            </div>
+          </section>
         </section>
       </section>
 
@@ -579,9 +808,14 @@
         <section class="inspector-card">
           <div class="inspector-heading"><span>FINGERING ALTERNATIVES</span>
             <span id="fingering-note">Select a note</span></div>
+          <label for="visual-disagreement-cost">Visual disagreement cost (0 disables)</label>
+          <input id="visual-disagreement-cost" type="number" min="0" max="1000000"
+                 step="0.5" value="0" disabled>
           <div id="fingering-alternatives" class="alternatives-list">
             Ranked positions are generated from the selected tuning and score sequence.
           </div>
+          <ol id="visual-fingering-observations" class="alternatives-list"
+              aria-label="Visual fingering observations"></ol>
         </section>
         <section class="inspector-card">
           <div class="inspector-heading"><span>CALIBRATION</span><span>Only validated probabilities</span></div>
@@ -666,8 +900,17 @@
         <span class="health-metric"><b>Native UI dispatch</b><output id="health-ui-dispatch">unmeasured</output></span>
         <span class="health-metric"><b>Provisional target</b><output id="health-provisional-target">unmeasured</output></span>
         <span class="health-metric"><b>Stabilized target</b><output id="health-stabilized-target">unmeasured</output></span>
-        <span id="health-overload" class="health-indicator" data-state="none">OVERLOAD: none observed</span>
+        <span id="health-overload" class="health-indicator" data-state="none">OVERLOAD NOW: clear · pressure this take: none</span>
+        <span id="health-take-loss" class="health-indicator" data-state="none">TAKE LOSS: none observed</span>
         <span id="health-input-gap" class="health-indicator" data-state="none">INPUT GAP: none observed</span>
+        <span class="health-metric"><b>Video FPS</b><output id="health-video-fps">unmeasured</output></span>
+        <span class="health-metric"><b>Preview skipped</b><output id="health-video-preview-skips">0</output></span>
+        <span class="health-metric"><b>Visual analysis</b><output id="health-video-analysis-status">idle</output></span>
+        <span class="health-metric"><b>Analysis skipped</b><output id="health-video-analysis-skips">0</output></span>
+        <span class="health-metric"><b>Recording drops</b><output id="health-video-recording-drops">0</output></span>
+        <span class="health-metric"><b>Video segments</b><output id="health-video-segments">0</output></span>
+        <span class="health-metric"><b>Encoder</b><output id="health-video-encoder">idle</output></span>
+        <span class="health-metric"><b>Sync provenance</b><output id="health-video-sync">unestimated</output></span>
       </div>
       <div class="status-progress" aria-label="Current phase progress">
         <div id="phase-progress" class="progress-track" role="progressbar" aria-label="Current processing phase"
@@ -719,6 +962,7 @@
   <script src="workspace.js"></script>
   <script src="app.js"></script>
   <script src="editor.js"></script>
+  <script src="video-review.js"></script>
   <script src="notation.js"></script>
 </body>
 </html>

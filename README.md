@@ -5,7 +5,7 @@ WebView2 workstation as its sole graphical interface. It combines first-pass
 transcription with editable notation/tab, canonical score projects, evidence
 review, and reproducible build/package checks while retaining the
 dependency-light WAV/YIN default and explicit optional ONNX, FFmpeg, ASIO,
-WebView2, and Verovio integrations.
+Media Foundation video capture/recording, WebView2, and Verovio integrations.
 
 This release is an early transcription aid, not a commercial-grade
 polyphonic automatic music transcription (AMT) system. The fast built-in YIN
@@ -50,12 +50,19 @@ WAV / optional FFmpeg       Windows ASIO callback
                  MusicXML / guitar tab / MIDI
                                |
                     CLI / optional WebView2 workstation
+
+Optional Windows video:
+Media Foundation camera -> bounded handoff -> MP4 project sidecar
+                                            -> calibrated take review
+Optional landmark-model analysis -> separate visual evidence API (not UI-wired)
 ```
 
 The default CLI and core library use only the C++ standard library. Optional
 integrations are configured explicitly and are not needed for WAV
-transcription. No native Win32 GUI is built; the WebView2 workstation is the
-only graphical frontend and is enabled explicitly for Windows builds.
+transcription. The video preset tests compile and deterministic fake sources in
+CI; physical camera, long-take and encoder qualification remain manual. No
+native Win32 GUI is built; the WebView2 workstation is the only graphical
+frontend and is enabled explicitly for Windows builds.
 
 Long model-backed WAV files can opt into `--bounded-inference` with an explicit
 `--backend`, or select **Bounded neural windows** in the workstation. This uses
@@ -163,6 +170,9 @@ versioned project file with autosave recovery. Version 2 adds integrity checks,
 annotations, preserved fingering alternatives and rhythm settings, explicit
 **Save with audio** portable-directory copies, and **Locate audio** relocation.
 Undo stacks reset on reopening; accepted edits and revision audit records remain.
+Video-capable projects also retain accepted synchronization-event pairs and a
+one-step manual clock adjustment undo. They can store a frame-scoped manual
+fretboard geometry guide; see [video timing and calibration](docs/video.md).
 The optional [Verovio engraving view](docs/notation-rendering.md) renders that
 accepted score as interactive, zoomable notation in the WebView2 workstation
 while preserving the editable canvas.
@@ -434,17 +444,48 @@ its ASIO backend enabled, then point Transcriber at that installation:
 
 ```powershell
 cmake -S ..\rtaudio -B rtaudio-build `
-  -DRTAUDIO_API_ASIO=ON -DRTAUDIO_API_WASAPI=OFF
+  -DRTAUDIO_API_ASIO=ON -DRTAUDIO_API_WASAPI=OFF `
+  -DCMAKE_POLICY_DEFAULT_CMP0091=NEW `
+  "-DCMAKE_MSVC_RUNTIME_LIBRARY=MultiThreaded`$<`$<CONFIG:Debug>:Debug>DLL"
 cmake --build rtaudio-build --config Release
 cmake --install rtaudio-build --prefix "$PWD\rtaudio-install"
 cmake -S . -B build-asio -DTRANSCRIBE_ENABLE_ASIO=ON `
   -DCMAKE_PREFIX_PATH="$PWD\rtaudio-install"
 ```
 
+RtAudio 6.0.1 rewrites `/MD` to `/MT` for static MSVC builds; the two
+runtime options above keep it on the DLL runtime used by Transcriber and avoid
+`LNK2005`/`LNK1169` duplicate C++ runtime symbols. RtAudio bundles the ASIO
+host sources it needs.
+
 Capture uses a fixed-size single-producer/single-consumer ring. The audio
 callback only copies samples; partial preview analysis and final transcription
 run outside the callback. Real-time support depends on the selected device's
 driver, sample-rate support, and buffer configuration.
+
+### Media Foundation video capture and recording
+
+Windows camera capture is optional and disabled by default. Configure and build
+the separate video preset to compile the Media Foundation backend and run fake
+source tests:
+
+```powershell
+cmake --preset windows-video
+cmake --build --preset windows-video --target transcriber-tests
+ctest --preset windows-video -R "video|preview|camera|recorder"
+```
+
+The fake source runs without a camera. The physical-device smoke test is skipped
+unless `TRANSCRIBE_VIDEO_DEVICE_SMOKE=1` is set. The short Media Foundation
+H.264/MP4 round-trip test is also opt-in with
+`TRANSCRIBE_VIDEO_ENCODER_SMOKE=1`. See
+[video timing and capture](docs/video.md) for recording behavior, synchronization,
+frame handoff and limitations.
+
+CI runs the Windows video preset as a compile-and-fake-source lane only. It
+does not access cameras or claim hardware encoder, timing or long-take
+qualification. Those checks are recorded in the
+[video manual acceptance procedure](docs/live-manual-acceptance.md).
 
 ## Accuracy and known limitations
 
@@ -464,6 +505,9 @@ driver, sample-rate support, and buffer configuration.
   persistent streaming neural inference engine. The bundled Basic Pitch model
   uses overlapping fixed windows and supports piano-range MIDI 28–96, while
   other ONNX models must follow the generic contract or have an adapter.
+- Visual fingering analysis is an optional library API requiring a separately
+  supplied fingertip model. The current workstation does not load or start
+  that worker; no model accuracy or real-time visual fingering claim is made.
 - GPU providers require a matching provider-enabled ONNX Runtime package and
   its runtime dependencies; they are not bundled with the default build.
 - Tempo, meter, and key are approximate estimates from note events. They are

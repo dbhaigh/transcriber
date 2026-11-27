@@ -152,6 +152,20 @@ their preceding list item. For example, editor history fixes, FFmpeg error
 handling, model-cache invalidation and owner licensing decisions can proceed
 independently with their own focused evidence.
 
+## Video feature release qualification
+
+The synchronized video capture/review and visual-evidence work is implemented
+behind optional Windows/video and model APIs. The `windows-video` CI job
+compiles that feature and runs deterministic fake-source tests only; it must
+not be treated as camera, encoder, ASIO timing, or long-take qualification.
+The version-2 [manual acceptance record](live-manual-acceptance.md) tracks
+camera preview, calibrated A/V offsets, disconnect/failure handling,
+save/reopen/relink, note seeking, fretboard overlay, manual visual evidence,
+and long-take measurements. These checks default to pending until completed
+on the target workstation. The current workstation does not start the optional
+visual-analysis worker; supplying a compatible landmark model and integrating
+that worker into the host remain separate release work.
+
 ## Completion criteria for this roadmap, not just green builds
 
 - Default build remains dependency-light and CLI-compatible.

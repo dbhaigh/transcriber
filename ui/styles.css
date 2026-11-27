@@ -838,6 +838,136 @@ body[data-theme="light"] .edit-details > summary { color: var(--text); }
 #view-standard-notation .notation-panel canvas { min-height: 260px; max-height: 460px; }
 #view-guitar-tablature .tab-panel canvas {
   height: clamp(220px, 34vh, 380px);
+}
+.camera-setup {
+  display: grid;
+  gap: 8px;
+  margin: 14px 0;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--panel-raised);
+}
+.camera-setup h2 { margin: 0; font-size: 13px; }
+.camera-preview-panel { max-width: 900px; margin: 0 auto; }
+#camera-preview-canvas {
+  display: block;
+  width: min(100%, 640px);
+  height: auto;
+  min-height: 180px;
+  max-height: 480px;
+  margin: 12px auto;
+  background: #080b0e;
+  object-fit: contain;
   min-height: 220px;
   max-height: 420px;
 }
+.video-review-panel { max-width: 1000px; margin: 0 auto; padding-bottom: 12px; }
+.video-review-panel .visual-label { gap: 12px; }
+.video-review-panel .visual-label label { display: flex; align-items: center; gap: 8px; }
+.video-review-panel .visual-label select { width: auto; min-width: 150px; }
+#video-review-stage {
+  position: relative;
+  width: min(100%, 960px);
+  max-height: min(68vh, 640px);
+  aspect-ratio: 16 / 9;
+  margin: 12px auto;
+  background: #080b0e;
+}
+#video-review-stage[hidden] { display: none; }
+#video-review-player {
+  display: block;
+  width: 100%;
+  height: 100%;
+  background: #080b0e;
+  object-fit: fill;
+}
+#fretboard-overlay {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  overflow: visible;
+  pointer-events: none;
+}
+#fretboard-overlay.armed {
+  pointer-events: auto;
+  cursor: crosshair;
+}
+.fretboard-capture-surface { fill: transparent; pointer-events: all; }
+.fretboard-outline, .fretboard-string, .fretboard-fret {
+  fill: none;
+  vector-effect: non-scaling-stroke;
+  pointer-events: none;
+}
+.fretboard-outline { stroke: #ffd166; stroke-width: 2; }
+.fretboard-string { stroke: #87e6d0; stroke-width: 1.4; }
+.fretboard-fret { stroke: #d6e5ff; stroke-width: 1; }
+.fretboard-handle {
+  fill: #ff886e;
+  stroke: #fff;
+  stroke-width: 2;
+  vector-effect: non-scaling-stroke;
+  pointer-events: all;
+  cursor: move;
+}
+.fretboard-handle:focus { stroke: #ffe66d; stroke-width: 3; }
+#video-review-player[hidden] { display: none; }
+.video-review-panel #video-review-empty {
+  max-width: 760px;
+  margin: 22px auto;
+  text-align: center;
+}
+.video-review-controls {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 8px 12px;
+}
+.video-review-controls label { color: var(--muted); font-size: 10px; }
+.video-review-controls select { width: auto; }
+.video-review-panel > #video-review-status { padding: 0 12px; text-align: center; }
+.video-calibration { border-top: 1px solid var(--border-soft); padding: 12px; }
+.video-calibration summary { cursor: pointer; font-weight: 600; }
+.video-calibration > label, .video-calibration output { display: block; margin-top: 8px; }
+.video-calibration input[type="range"] { width: 100%; }
+.video-calibration-controls { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin: 8px 0; }
+.video-calibration-controls select { flex: 1 1 180px; min-width: 0; }
+.video-calibration-controls input[type="number"] { width: 80px; }
+.video-calibration ol { margin: 8px 0; padding-left: 22px; }
+.fretboard-calibration .video-calibration-controls input[type="number"] { width: 72px; }
+.fretboard-coordinate-fields {
+  display: grid;
+  grid-template-columns: minmax(180px, 1fr) 92px minmax(36px, auto) 92px;
+  align-items: center;
+  gap: 6px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  margin: 10px 0;
+  padding: 8px;
+}
+.fretboard-coordinate-fields legend { color: var(--muted); font-size: 11px; }
+.fretboard-coordinate-fields input { width: 90px; }
+.visual-observation-entry {
+  display: grid;
+  grid-template-columns: minmax(150px, 1fr) 100px;
+  align-items: center;
+  gap: 8px;
+  border: 1px solid var(--border-soft);
+  border-radius: 6px;
+  margin: 12px 0;
+  padding: 10px;
+}
+.visual-observation-entry legend { color: var(--muted); font-size: 11px; }
+.visual-observation-entry .field-hint,
+.visual-observation-entry button { grid-column: 1 / -1; }
+#visual-fingering-observations {
+  display: flex;
+  flex-direction: column;
+  list-style: decimal;
+  gap: 8px;
+  padding-left: 28px;
+}
+#visual-fingering-observations li { display: flex; flex-wrap: wrap; gap: 6px; }

@@ -25,6 +25,13 @@
       "inherits": "windows-base"
     },
     {
+      "name": "windows-video",
+      "inherits": "windows-release",
+      "cacheVariables": {
+        "TRANSCRIBE_ENABLE_VIDEO": "ON"
+      }
+    },
+    {
       "name": "windows-webview2-release",
       "inherits": "windows-release",
       "cacheVariables": {
@@ -103,6 +110,11 @@
       "configuration": "Release"
     },
     {
+      "name": "windows-video",
+      "configurePreset": "windows-video",
+      "configuration": "Release"
+    },
+    {
       "name": "windows-webview2-release",
       "configurePreset": "windows-webview2-release",
       "configuration": "Release"
@@ -144,6 +156,14 @@
     {
       "name": "windows-release",
       "configurePreset": "windows-release",
+      "configuration": "Release",
+      "output": {
+        "outputOnFailure": true
+      }
+    },
+    {
+      "name": "windows-video",
+      "configurePreset": "windows-video",
       "configuration": "Release",
       "output": {
         "outputOnFailure": true

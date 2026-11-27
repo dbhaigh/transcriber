@@ -407,13 +407,13 @@ struct LiveTranscriptionSession::Impl {
     }
 
     // ---------------- events ----------------
-    void emit(LiveEventKind kind, const Tracked* tracked, std::optional<LiveNote> previous = {},
+    void emit(LiveEventKind kind, const Tracked* note_track, std::optional<LiveNote> previous = {},
               std::string message = {}, std::uint64_t gap_first = 0, std::uint64_t gap_end = 0) {
         LiveEvent event;
         event.kind = kind;
-        if (tracked) {
-            event.note = tracked->note;
-            event.timing.onset_capture_time = tracked->onset_capture;
+        if (note_track) {
+            event.note = note_track->note;
+            event.timing.onset_capture_time = note_track->onset_capture;
         }
         event.previous = std::move(previous);
         event.message = std::move(message);
@@ -428,9 +428,9 @@ struct LiveTranscriptionSession::Impl {
         {
             std::lock_guard lock(events_mutex);
             event.sequence = ++sequence;
-            if (tracked) {
-                if (kind == LiveEventKind::NoteRetracted) notes.erase(tracked->serial);
-                else notes[tracked->serial] = tracked->note;
+            if (note_track) {
+                if (kind == LiveEventKind::NoteRetracted) notes.erase(note_track->serial);
+                else notes[note_track->serial] = note_track->note;
                 while (notes.size() > options.max_snapshot_notes) {
                     notes.erase(notes.begin());
                     ++evicted;
@@ -479,64 +479,64 @@ struct LiveTranscriptionSession::Impl {
     }
 
     Tracked make_note(int midi, std::uint64_t onset, double strength, bool truncated) {
-        Tracked tracked;
-        tracked.serial = ++serial;
-        tracked.note.id = (options.stream_id.empty() ? "" : options.stream_id + "/") +
-            "live-" + std::to_string(tracked.serial);
-        tracked.note.midi_pitch = midi;
-        tracked.note.sample_rate = rate;
-        tracked.note.onset_frame = onset;
-        tracked.note.raw_strength = strength;
-        tracked.first_emitted = clock();
-        tracked.note.source_model = model_id;
-        tracked.note.detection_method = detection_method;
-        tracked.note.onset_truncated = truncated;
-        tracked.onset_capture = capture_time_for(onset);
-        tracked.active_until = onset;
-        return tracked;
+        Tracked note_track;
+        note_track.serial = ++serial;
+        note_track.note.id = (options.stream_id.empty() ? "" : options.stream_id + "/") +
+            "live-" + std::to_string(note_track.serial);
+        note_track.note.midi_pitch = midi;
+        note_track.note.sample_rate = rate;
+        note_track.note.onset_frame = onset;
+        note_track.note.raw_strength = strength;
+        note_track.first_emitted = clock();
+        note_track.note.source_model = model_id;
+        note_track.note.detection_method = detection_method;
+        note_track.note.onset_truncated = truncated;
+        note_track.onset_capture = capture_time_for(onset);
+        note_track.active_until = onset;
+        return note_track;
     }
 
-    void stabilize(Tracked& tracked) {
-        if (tracked.note.state != EventLifecycle::Provisional) return;
-        auto previous = tracked.note;
-        tracked.note.state = EventLifecycle::Stabilized;
-        ++tracked.note.revision;
-        emit(LiveEventKind::NoteStabilized, &tracked, previous);
+    void stabilize(Tracked& note_track) {
+        if (note_track.note.state != EventLifecycle::Provisional) return;
+        auto previous = note_track.note;
+        note_track.note.state = EventLifecycle::Stabilized;
+        ++note_track.note.revision;
+        emit(LiveEventKind::NoteStabilized, &note_track, previous);
         std::lock_guard lock(metrics_mutex);
-        confirmation.add(seconds(clock() - tracked.first_emitted));
+        confirmation.add(seconds(clock() - note_track.first_emitted));
     }
 
-    void retract(Tracked& tracked, const std::string& reason) {
-        auto previous = tracked.note;
-        tracked.note.state = EventLifecycle::Rejected;
-        ++tracked.note.revision;
-        emit(LiveEventKind::NoteRetracted, &tracked, previous, reason);
+    void retract(Tracked& note_track, const std::string& reason) {
+        auto previous = note_track.note;
+        note_track.note.state = EventLifecycle::Rejected;
+        ++note_track.note.revision;
+        emit(LiveEventKind::NoteRetracted, &note_track, previous, reason);
         retired.emplace_back(previous.midi_pitch, previous.onset_frame);
         if (retired.size() > 256) retired.pop_front();
     }
 
-    void close(Tracked& tracked, std::uint64_t frame) {
-        auto previous = tracked.note;
-        tracked.note.offset_frame = std::max(frame, tracked.note.onset_frame + 1);
-        ++tracked.note.revision;
-        emit(LiveEventKind::NoteOff, &tracked, previous);
+    void close(Tracked& note_track, std::uint64_t frame) {
+        auto previous = note_track.note;
+        note_track.note.offset_frame = std::max(frame, note_track.note.onset_frame + 1);
+        ++note_track.note.revision;
+        emit(LiveEventKind::NoteOff, &note_track, previous);
     }
 
-    void finalize_note(Tracked& tracked) {
-        if (tracked.note.finalized || tracked.note.state == EventLifecycle::Rejected ||
-            !tracked.note.offset_frame || tracked.note.state == EventLifecycle::Provisional) return;
-        auto previous = tracked.note;
-        tracked.note.finalized = true;
-        ++tracked.note.revision;
-        emit(LiveEventKind::NoteFinalized, &tracked, previous);
+    void finalize_note(Tracked& note_track) {
+        if (note_track.note.finalized || note_track.note.state == EventLifecycle::Rejected ||
+            !note_track.note.offset_frame || note_track.note.state == EventLifecycle::Provisional) return;
+        auto previous = note_track.note;
+        note_track.note.finalized = true;
+        ++note_track.note.revision;
+        emit(LiveEventKind::NoteFinalized, &note_track, previous);
     }
 
     // Segment-final decision for a note that can receive no further evidence.
-    void settle(Tracked& tracked, std::uint64_t minimum_frames, bool allow_stabilize) {
-        if (tracked.note.state != EventLifecycle::Provisional) return;
-        const auto end = tracked.note.offset_frame.value_or(tracked.active_until);
-        if (allow_stabilize && end >= tracked.note.onset_frame + minimum_frames) stabilize(tracked);
-        else retract(tracked, "insufficient evidence before segment end");
+    void settle(Tracked& note_track, std::uint64_t minimum_frames, bool allow_stabilize) {
+        if (note_track.note.state != EventLifecycle::Provisional) return;
+        const auto end = note_track.note.offset_frame.value_or(note_track.active_until);
+        if (allow_stabilize && end >= note_track.note.onset_frame + minimum_frames) stabilize(note_track);
+        else retract(note_track, "insufficient evidence before segment end");
     }
 
     // ---------------- incremental YIN ----------------
@@ -548,16 +548,16 @@ struct LiveTranscriptionSession::Impl {
     }
 
     void yin_close(std::uint64_t frame) {
-        auto& tracked = *yin_active;
-        const auto end = std::max(frame, tracked.note.onset_frame + 1);
-        tracked.active_until = end;
-        if (tracked.note.state == EventLifecycle::Provisional &&
-            end - tracked.note.onset_frame < frames(options.yin.minimum_duration_seconds)) {
-            retract(tracked, "shorter than minimum duration before stabilization");
+        auto& note_track = *yin_active;
+        const auto end = std::max(frame, note_track.note.onset_frame + 1);
+        note_track.active_until = end;
+        if (note_track.note.state == EventLifecycle::Provisional &&
+            end - note_track.note.onset_frame < frames(options.yin.minimum_duration_seconds)) {
+            retract(note_track, "shorter than minimum duration before stabilization");
         } else {
-            stabilize(tracked);
-            close(tracked, end);
-            finalize_note(tracked);
+            stabilize(note_track);
+            close(note_track, end);
+            finalize_note(note_track);
         }
         yin_active.reset();
     }
@@ -662,11 +662,11 @@ struct LiveTranscriptionSession::Impl {
         return candidates;
     }
 
-    void update(Tracked& tracked, const Candidate& c, std::uint64_t end, bool final_window) {
-        tracked.seen = true;
-        ++tracked.confirmations;
-        tracked.note.raw_strength = std::max(tracked.note.raw_strength, c.strength);
-        const auto previous = tracked.note;
+    void update(Tracked& note_track, const Candidate& c, std::uint64_t end, bool final_window) {
+        note_track.seen = true;
+        ++note_track.confirmations;
+        note_track.note.raw_strength = std::max(note_track.note.raw_strength, c.strength);
+        const auto previous = note_track.note;
         const auto cap = window_frames / 2;
         const auto context = [&](std::uint64_t frame) {
             return final_window ? cap : std::min(end - std::min(end, frame), cap);
@@ -675,45 +675,45 @@ struct LiveTranscriptionSession::Impl {
             return static_cast<long double>(change_frames) >
                 static_cast<long double>(options.window.correction_seconds) * rate;
         };
-        bool changed = false, reopened = false, closed = false;
-        if (!c.truncated && context(c.onset) > tracked.onset_context) {
-            if (exceeds_correction(distance(c.onset, tracked.note.onset_frame))) {
-                tracked.note.onset_frame = c.onset;
-                tracked.onset_capture = capture_time_for(c.onset);
+        bool changed = false, reopened = false, note_closed = false;
+        if (!c.truncated && context(c.onset) > note_track.onset_context) {
+            if (exceeds_correction(distance(c.onset, note_track.note.onset_frame))) {
+                note_track.note.onset_frame = c.onset;
+                note_track.onset_capture = capture_time_for(c.onset);
                 changed = true;
             }
-            tracked.onset_context = context(c.onset);
+            note_track.onset_context = context(c.onset);
         }
         if (c.open) {
-            tracked.active_until = std::max(tracked.active_until, end - std::min(end, right_guard));
-            if (tracked.note.offset_frame) {
-                tracked.note.offset_frame.reset();
-                tracked.offset_context = 0;
+            note_track.active_until = std::max(note_track.active_until, end - std::min(end, right_guard));
+            if (note_track.note.offset_frame) {
+                note_track.note.offset_frame.reset();
+                note_track.offset_context = 0;
                 changed = reopened = true;
             }
         } else {
-            tracked.active_until = std::max(tracked.active_until, c.offset);
-            if (!tracked.note.offset_frame) {
-                tracked.note.offset_frame = c.offset;
-                tracked.offset_context = context(c.offset);
-                closed = true;
-            } else if (context(c.offset) > tracked.offset_context) {
-                if (exceeds_correction(distance(c.offset, *tracked.note.offset_frame))) {
-                    tracked.note.offset_frame = c.offset;
+            note_track.active_until = std::max(note_track.active_until, c.offset);
+            if (!note_track.note.offset_frame) {
+                note_track.note.offset_frame = c.offset;
+                note_track.offset_context = context(c.offset);
+                note_closed = true;
+            } else if (context(c.offset) > note_track.offset_context) {
+                if (exceeds_correction(distance(c.offset, *note_track.note.offset_frame))) {
+                    note_track.note.offset_frame = c.offset;
                     changed = true;
                 }
-                tracked.offset_context = context(c.offset);
+                note_track.offset_context = context(c.offset);
             }
         }
-        if (tracked.note.offset_frame && *tracked.note.offset_frame <= tracked.note.onset_frame) {
-            tracked.note.offset_frame = tracked.note.onset_frame + 1;
+        if (note_track.note.offset_frame && *note_track.note.offset_frame <= note_track.note.onset_frame) {
+            note_track.note.offset_frame = note_track.note.onset_frame + 1;
         }
-        if (closed || changed) {
-            ++tracked.note.revision;
-            emit(closed ? LiveEventKind::NoteOff : LiveEventKind::NoteCorrected, &tracked, previous,
-                 reopened ? "reopened by later evidence" : closed ? "" : "timing refined with more context");
+        if (note_closed || changed) {
+            ++note_track.note.revision;
+            emit(note_closed ? LiveEventKind::NoteOff : LiveEventKind::NoteCorrected, &note_track, previous,
+                 reopened ? "reopened by later evidence" : note_closed ? "" : "timing refined with more context");
         }
-        if (tracked.confirmations >= options.window.confirmations) stabilize(tracked);
+        if (note_track.confirmations >= options.window.confirmations) stabilize(note_track);
     }
 
     void reconcile(std::vector<Candidate>& candidates, std::uint64_t first, std::uint64_t end,
@@ -727,7 +727,7 @@ struct LiveTranscriptionSession::Impl {
             c.truncated = !segment_head && c.onset < first + left_guard;
             c.open = !final_window && c.offset + right_guard > end;
         }
-        for (auto& tracked : this->tracked) tracked.seen = false;
+        for (auto& note_track : tracked) note_track.seen = false;
 
         struct Pair { std::uint64_t cost; std::size_t candidate, note; bool hidden_onset; };
         std::vector<Pair> pairs;
@@ -1479,6 +1479,30 @@ LiveMetrics LiveTranscriptionSession::metrics() const {
     result.overloaded = under_pressure(result.input_queue_depth, result.input_queue_capacity) ||
         under_pressure(result.event_queue_depth, result.event_queue_capacity) ||
         (lag_limit != 0 && result.current_lag_frames >= lag_limit);
+    result.overload_observed = result.overloaded ||
+        under_pressure(result.input_queue_high_water, result.input_queue_capacity) ||
+        under_pressure(result.event_queue_high_water, result.event_queue_capacity) ||
+        (lag_limit != 0 && result.maximum_lag_frames >= lag_limit);
+
+    const auto add_reason = [&result](LiveDegradedReason reason, bool occurred) {
+        if (occurred) result.degraded_reasons |= degraded_reason_bit(reason);
+    };
+    add_reason(LiveDegradedReason::QueuePressure, result.overload_observed);
+    add_reason(LiveDegradedReason::InputRefused, result.blocks_refused != 0);
+    add_reason(LiveDegradedReason::InputRejected, result.blocks_rejected != 0);
+    add_reason(LiveDegradedReason::InputGap,
+               result.gap_frames != 0 || result.discontinuities != 0);
+    add_reason(LiveDegradedReason::SequenceGap, result.sequence_gaps != 0);
+    add_reason(LiveDegradedReason::AnalysisSkipped,
+               result.skipped_frames != 0 || result.windows_coalesced != 0);
+    add_reason(LiveDegradedReason::EventsDropped, result.events_dropped != 0);
+    add_reason(LiveDegradedReason::MarkersCoalesced, result.input_markers_coalesced != 0);
+    add_reason(LiveDegradedReason::RecordingTruncated, result.recording_truncated);
+    add_reason(LiveDegradedReason::ModelErrors, result.model_errors != 0);
+    add_reason(LiveDegradedReason::TrackedNotesRefused,
+               result.tracked_notes_refused != 0);
+    result.loss_observed =
+        (result.degraded_reasons & ~degraded_reason_bit(LiveDegradedReason::QueuePressure)) != 0;
     return result;
 }
 

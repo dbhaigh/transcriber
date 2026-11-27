@@ -56,6 +56,7 @@ struct LiveCaptureTransport {
     bool pending_discontinuity{};
     std::uint64_t sequence{};
     std::uint64_t stream_epoch{};
+    AudioCaptureTimingObserver* timing_observer{};
 
     int receive(const float *input, std::size_t frames, bool overflow, live::Nanoseconds captured) noexcept {
         if (rejected.load(std::memory_order_acquire)) return 2;
@@ -82,6 +83,9 @@ struct LiveCaptureTransport {
                 return 2;
             } else {
                 delivered_frames.fetch_add(count, std::memory_order_relaxed);
+                if (timing_observer) {
+                    timing_observer->observe({first, captured});
+                }
                 pending_discontinuity = false;
             }
         }

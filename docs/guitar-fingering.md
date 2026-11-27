@@ -56,7 +56,8 @@ independent limits: set both as appropriate. Score projects persist tuning,
 capo and optional physical count, and validate manual assignments against them.
 Old projects without physical count retain the previous behavior.
 Search range/cost/budget settings are suggestion-generation settings, not
-persisted performance facts. The GUI can open extended-string projects and edit
+persisted performance facts; the visual disagreement weight is saved as a
+project analysis setting, not as performance evidence. The GUI can open extended-string projects and edit
 their strings; its tuning chooser still provides the five named six-string presets.
 
 ## Assignment and costs
@@ -87,6 +88,7 @@ The sequence cost is a sum of these terms:
 | Repeated strings | `repeated_string_cost` per note using a string in the preceding onset group; default 0. | Optional penalty for repeated-string attacks. |
 | String crossings | `string_crossing_cost × max(0, nearest previous string distance - 1)` per assigned note; default 0. | Optional penalty for skipping strings. |
 | Awkward transitions | `awkward_transition_cost × abs(fret change) / max(0.05, onset delta seconds)` for strings shared with the preceding group; default 0. | Optional penalty for fast same-string shifts. |
+| Visual disagreement | `visual_disagreement_cost` for each visible observation whose candidate set excludes the position; default 0. | Optional ranking pressure toward reviewed visual evidence. |
 | Unassigned notes | `unresolved_note_cost`, default `1000`, per note | Reports the unresolved cost; assignment count has priority over all costs. |
 
 Preferred-position cost excludes open strings; hand movement uses the mean
@@ -107,11 +109,39 @@ that position. `performed_position_unknown` remains true and
 `calibrated_fingering_confidence` is absent; a clear ergonomic winner does not
 resolve the recording's original position.
 
+## Optional visual fingering evidence
+
+Projects can store manual or model-sourced observations linked to a score note,
+video asset, segment epoch, and inclusive frame range. An observation can record
+one or more candidate string/fret positions, a raw visual score, a visible,
+occluded, or unknown state, and the fretboard calibration snapshot used when it
+was created. Manual observations can be entered on a paused decoded video frame.
+Raw model scores are uncalibrated ranking values, **not probabilities**.
+
+Visual evidence is review-only: saving, reopening, or ranking an observation
+does not change score tablature. It appears beside the ergonomic candidates,
+can be revisited at its corresponding video frame, and can be removed. An
+audio-incompatible visual candidate is reported as rejected and is never offered
+for acceptance. A compatible position changes the score only after an explicit
+user choice through the editor's existing pitch- and collision-protected manual
+fingering path.
+
+`FingeringOptions::visual_disagreement_cost` is an independent nonnegative
+ranking weight and defaults to zero, preserving the existing ranking when
+visual evidence is present. A positive value penalizes a position that
+disagrees with a visible observation; occluded and unknown observations do not
+affect ranking. The workstation stores this setting in schema-6 projects.
+Only a unique, compatible, visible **manual** observation can mark
+`performed_position_unknown` false; model suggestions, raw scores, ergonomic
+rankings, and accepted tablature edits do not make that claim. No automated
+visual estimator is implied.
+
 All weights are configurable in `FingeringOptions`: `fret_height_cost`,
 `preferred_position_cost`, `position_shift_cost`, `string_preference_cost`,
 `stretch_cost`, `repeated_string_cost`, `string_crossing_cost`,
-`awkward_transition_cost`, and `unresolved_note_cost`. They must be finite and
-nonnegative. Hard feasibility uses `maximum_chord_fret_span` and
+`awkward_transition_cost`, `unresolved_note_cost`, and
+`visual_disagreement_cost`. They must be finite and nonnegative. Hard
+feasibility uses `maximum_chord_fret_span` and
 `maximum_fretting_fingers` (1-4), rather than a cost that permits impossible
 chords. Timing tolerances and ambiguity margin remain configurable.
 

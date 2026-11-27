@@ -20,6 +20,17 @@ struct AsioInputDevice {
     std::vector<unsigned int> sample_rates;
 };
 
+struct AudioCaptureTiming {
+    std::uint64_t first_frame{};
+    live::Nanoseconds capture_time{};
+};
+
+class AudioCaptureTimingObserver {
+public:
+    virtual ~AudioCaptureTimingObserver() = default;
+    virtual void observe(AudioCaptureTiming timing) noexcept = 0;
+};
+
 struct AsioCaptureOptions {
     std::optional<unsigned int> device_id;
     std::uint32_t sample_rate{44100};
@@ -28,6 +39,8 @@ struct AsioCaptureOptions {
     std::function<void(std::uint32_t buffer_frames, std::uint64_t driver_latency_frames)> stream_opened;
     live::ChannelLayout layout{live::ChannelLayout::DiscreteInterleaved};
     std::uint64_t stream_epoch{};
+    // Must be bounded and real-time safe; called only for successfully accepted blocks.
+    AudioCaptureTimingObserver* timing_observer{};
 };
 
 std::vector<AsioInputDevice> enumerate_asio_input_devices();

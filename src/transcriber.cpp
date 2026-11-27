@@ -87,37 +87,37 @@ PitchEstimate yin_with_workspace(std::span<const float> samples, std::uint32_t s
     }
     workspace.difference.assign(max_lag + 1, 0.0);
     workspace.cumulative.assign(max_lag + 1, 1.0);
-    std::size_t lag = 1;
+    std::size_t difference_lag = 1;
     // Independent lags share the input scan; each sum retains its original order.
-    for (; lag + 3 <= max_lag; lag += 4) {
+    for (; difference_lag + 3 <= max_lag; difference_lag += 4) {
         std::array<double, 4> sums{};
-        const std::size_t common = samples.size() - lag - 3;
+        const std::size_t common = samples.size() - difference_lag - 3;
         for (std::size_t i = 0; i < common; ++i) {
             const double sample = samples[i];
-            const double d0 = sample - samples[i + lag];
-            const double d1 = sample - samples[i + lag + 1];
-            const double d2 = sample - samples[i + lag + 2];
-            const double d3 = sample - samples[i + lag + 3];
+            const double d0 = sample - samples[i + difference_lag];
+            const double d1 = sample - samples[i + difference_lag + 1];
+            const double d2 = sample - samples[i + difference_lag + 2];
+            const double d3 = sample - samples[i + difference_lag + 3];
             sums[0] += d0 * d0;
             sums[1] += d1 * d1;
             sums[2] += d2 * d2;
             sums[3] += d3 * d3;
         }
         for (std::size_t lane = 0; lane < sums.size(); ++lane) {
-            for (std::size_t i = common; i + lag + lane < samples.size(); ++i) {
-                const double delta = static_cast<double>(samples[i]) - samples[i + lag + lane];
+            for (std::size_t i = common; i + difference_lag + lane < samples.size(); ++i) {
+                const double delta = static_cast<double>(samples[i]) - samples[i + difference_lag + lane];
                 sums[lane] += delta * delta;
             }
-            workspace.difference[lag + lane] = sums[lane];
+            workspace.difference[difference_lag + lane] = sums[lane];
         }
     }
-    for (; lag <= max_lag; ++lag) {
+    for (; difference_lag <= max_lag; ++difference_lag) {
         double sum = 0.0;
-        for (std::size_t i = 0; i + lag < samples.size(); ++i) {
-            const double delta = static_cast<double>(samples[i]) - samples[i + lag];
+        for (std::size_t i = 0; i + difference_lag < samples.size(); ++i) {
+            const double delta = static_cast<double>(samples[i]) - samples[i + difference_lag];
             sum += delta * delta;
         }
-        workspace.difference[lag] = sum;
+        workspace.difference[difference_lag] = sum;
     }
 
     double running_sum = 0.0;

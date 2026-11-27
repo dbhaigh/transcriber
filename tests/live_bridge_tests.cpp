@@ -28,12 +28,26 @@ LiveEvent event(LiveEventKind kind, const LiveNote& value) {
 
 }  // namespace
 
+TEST_CASE("live bridge keeps control and event protocol versions separate",
+          "[live][live-bridge]") {
+    REQUIRE(control_protocol_version == 1);
+    REQUIRE(protocol_version == 3);
+}
+
 TEST_CASE("live bridge allowlist accepts capture operations and rejects unknown actions",
           "[live-bridge]") {
     REQUIRE(operation_allowed("start-capture"));
     REQUIRE(operation_allowed("stop-capture"));
     REQUIRE(operation_allowed("cancel"));
     REQUIRE(operation_allowed("transcribe"));
+    REQUIRE(operation_allowed("list-cameras"));
+    REQUIRE(operation_allowed("start-preview"));
+    REQUIRE(operation_allowed("stop-preview"));
+    REQUIRE(operation_allowed("save-fretboard-calibration"));
+    REQUIRE(operation_allowed("clear-fretboard-calibration"));
+    REQUIRE(operation_allowed("save-visual-fingering-observation"));
+    REQUIRE(operation_allowed("remove-visual-fingering-observation"));
+    REQUIRE(operation_allowed("set-visual-disagreement-cost"));
     REQUIRE_FALSE(operation_allowed("start-capture-extra"));
     REQUIRE_FALSE(operation_allowed("poll-events"));
     REQUIRE_FALSE(operation_allowed(""));
@@ -68,6 +82,11 @@ TEST_CASE("live bridge message has versioned revision-keyed change categories", 
     coalescer.append(batch);
     LiveMetrics metrics;
     metrics.events_dropped = 4;
+    metrics.overload_observed = true;
+    metrics.loss_observed = true;
+    metrics.degraded_reasons =
+        degraded_reason_bit(LiveDegradedReason::InputRefused) |
+        degraded_reason_bit(LiveDegradedReason::InputGap);
     metrics.capture_latency.p50_seconds = 0.01;
     metrics.capture_latency.p95_seconds = 0.02;
     metrics.capture_latency.p99_seconds = 0.03;
@@ -86,11 +105,46 @@ TEST_CASE("live bridge message has versioned revision-keyed change categories", 
     REQUIRE(message.gaps.front().first_frame == 240);
     REQUIRE(message.gaps.front().end_frame == 320);
     REQUIRE(message.metrics.events_dropped == 4);
+    REQUIRE(message.metrics.overload_observed);
+    REQUIRE(message.metrics.loss_observed);
+    REQUIRE(message.metrics.degraded_reasons == metrics.degraded_reasons);
     REQUIRE(message.metrics.capture_latency.p50_seconds == 0.01);
     REQUIRE(message.metrics.capture_latency.p95_seconds == 0.02);
     REQUIRE(message.metrics.capture_latency.p99_seconds == 0.03);
     REQUIRE(message.state == CaptureState::Capturing);
     REQUIRE(message.status == "Capturing input");
+}
+
+TEST_CASE("live bridge preserves optional video health in metrics snapshots",
+          "[live][live-bridge]") {
+    Coalescer coalescer;
+    LiveMetrics metrics;
+    metrics.video.emplace();
+    metrics.video->active = true;
+    metrics.video->degraded = true;
+    metrics.video->width = 640;
+    metrics.video->height = 480;
+    metrics.video->recording_drops = 3;
+    metrics.video->synchronization_observations = 12;
+    metrics.video->mapping_provenance = "arrival-time-estimate";
+    metrics.video->status = "Camera reconnected";
+
+    const auto message = coalescer.take(metrics, CaptureState::Capturing, "Capturing input");
+    REQUIRE(message.version == 3);
+    REQUIRE(message.metrics.video);
+    CHECK(message.metrics.video->active);
+    CHECK(message.metrics.video->degraded);
+    CHECK(message.metrics.video->width == 640);
+    CHECK(message.metrics.video->height == 480);
+    CHECK(message.metrics.video->recording_drops == 3);
+    CHECK(message.metrics.video->synchronization_observations == 12);
+    CHECK(message.metrics.video->mapping_provenance == "arrival-time-estimate");
+    CHECK(message.metrics.video->status == "Camera reconnected");
+
+    metrics.video.reset();
+    const auto audio_only = coalescer.take(metrics, CaptureState::Capturing, "Audio only");
+    REQUIRE_FALSE(audio_only.metrics.video);
+    REQUIRE(message.metrics.video->status == "Camera reconnected");
 }
 
 TEST_CASE("live bridge coalesces bursts and ignores stale or equal note revisions", "[live-bridge]") {
