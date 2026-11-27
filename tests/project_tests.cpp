@@ -224,7 +224,7 @@ std::filesystem::path temporary_base(std::string_view label) {
 } // namespace
 
 TEST_CASE("current project schema preserves edited musical and tablature state",
-          "[project][serialization]") {
+          "[project][serialization][video][corrections]") {
     auto project = sample_project();
     transcribe::InterpretationOptions interpretation_options;
     interpretation_options.tempo_bpm = 100.;
@@ -251,7 +251,22 @@ TEST_CASE("current project schema preserves edited musical and tablature state",
         transcribe::ChangeScoreFingering{id, 1, 1}};
     editor.apply(transaction);
     project.score = editor.document();
-    project.exports.clear();
+    project.exports = {{
+        "json", "fixture.score.json", project.score.revision, true, {}}};
+    project.videos.push_back(sample_video());
+    transcribe::set_project_video_fretboard_calibration(
+        project, "camera-main", sample_fretboard_calibration());
+    transcribe::VisualFingeringObservation observation;
+    observation.id = "visual-note-1";
+    observation.note_id = id;
+    observation.video_id = "camera-main";
+    observation.epoch = 7;
+    observation.first_frame = 20;
+    observation.last_frame = 25;
+    observation.state = transcribe::VisualFingeringObservationState::Visible;
+    observation.source = "Manual";
+    observation.candidates = {{1, 1, .75}};
+    transcribe::set_project_visual_fingering_observation(project, observation);
     project.annotations = {{"phrase", id, "Keep this expressive onset."},
                            {"project-notes", {}, "Original take; no embedded audio."}};
     transcribe::ProjectFingeringAlternative alternative;
@@ -283,6 +298,18 @@ TEST_CASE("current project schema preserves edited musical and tablature state",
     REQUIRE(restored.score.instrument.tuning.back() == 38);
     REQUIRE(restored.score.metadata.time_numerator == 3);
     REQUIRE(restored.score.metadata.key_fifths == 2);
+    REQUIRE_FALSE(restored.score.corrections.empty());
+    REQUIRE(restored.score.corrections.front().reason == "Hand-corrected phrase");
+    REQUIRE(restored.exports.size() == 1);
+    REQUIRE(restored.exports.front().format == "json");
+    REQUIRE(restored.exports.front().score_revision == restored.score.revision);
+    REQUIRE(restored.videos.size() == 1);
+    REQUIRE(restored.videos.front().fretboard_calibration);
+    REQUIRE(restored.videos.front().fretboard_calibration->reference_frame == 30);
+    REQUIRE(restored.visual_fingering_observations.size() == 1);
+    REQUIRE(restored.visual_fingering_observations.front().note_id == id);
+    REQUIRE(restored.visual_fingering_observations.front().candidates.size() == 1);
+    REQUIRE(restored.visual_fingering_observations.front().candidates.front().fret == 1);
     REQUIRE(restored.annotations.front().note_id == id);
     REQUIRE(restored.fingering_alternatives.front().positions.front().fret == 6);
     REQUIRE(restored.fingering_alternatives.front().cost_components[2] == 2.5);
@@ -1041,7 +1068,6 @@ TEST_CASE("project export records preserve canonical score JSON output",
     REQUIRE(restored.exports.front().format == "json");
     REQUIRE(restored.exports.front().path == "fixture.score.json");
     project.exports.front().format = "unknown";
-    REQUIRE_THROWS(transcribe::validate_project_document(project));
     REQUIRE_THROWS(transcribe::validate_project_document(project));
 }
 

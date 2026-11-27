@@ -1,11 +1,14 @@
 # Engineering audit
 
-## Current audit: 0.1.5 baseline
+## Historical audit: 0.1.5 baseline
 
 Audit date: 2026-10-21. Source baseline: `1528f91` (Transcriber 0.1.5).
-The worktree was clean before this documentation update. No application
-implementation was modified. This current audit supersedes the historical
-0.1.4 findings preserved below.
+The worktree was clean before this audit's documentation update. No application
+implementation was modified by that audit. Its findings superseded the 0.1.4
+findings preserved below, but describe the audited baseline rather than the
+current release. See [the release checklist](release-checklist.md) and
+[reliability matrix](reliability.md#executed-local-release-readiness-matrix)
+for current qualification status.
 
 This is a source-level engineering and correctness audit, not a security
 penetration test, a hardware qualification, or a claim of commercial-grade
@@ -380,9 +383,10 @@ described in [evaluation.md](evaluation.md) and [python/README.md](../python/REA
 
 The following sections and F01–F29 anchors are preserved from the audit dated
 2026-10-20 at commit `0561397`. They are historical evidence only; do not
-interpret their severity, reproduction status or inventory as a current
-0.1.5 finding. The current source-verified findings and test results above
-take precedence. The roadmap's historical finding links continue to resolve.
+interpret their severity, reproduction status or inventory as findings for
+later releases. The 0.1.5 audit above superseded this snapshot, but neither
+establishes current release status. The roadmap's historical finding links
+continue to resolve.
 
 ## 1. Historical scope, baseline, and interpretation
 

@@ -4,6 +4,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -109,6 +110,7 @@ def main():
     parser.add_argument("--expect-verovio", action="store_true")
     parser.add_argument("--expect-model", action="store_true")
     parser.add_argument("--expect-ffmpeg", action="store_true")
+    parser.add_argument("--expect-asio", action="store_true")
     parser.add_argument("--expect-msvc-runtime", action="store_true")
     parser.add_argument(
         "--isolated-runtime",
@@ -124,10 +126,25 @@ def main():
         license_file = require_named(root, "LICENSE", "the project MIT license")
         require("MIT License" in license_file.read_text(encoding="utf-8"),
                 "Packaged project license is not MIT")
+        readme = license_file.parent / "README.md"
+        require(readme.is_file(), "The packaged README is missing beside the project license")
+        guide_links = set(re.findall(
+            r"\]\((docs/[^)#]+)(?:#[^)]*)?\)", readme.read_text(encoding="utf-8")))
+        require(guide_links, "The packaged README contains no documentation links")
+        for guide in guide_links:
+            require((readme.parent / PurePosixPath(guide)).is_file(),
+                    f"Packaged README documentation link is missing: {guide}")
         docs = require_named(root, "dependency-licenses.md", "the dependency license inventory")
         require(docs.stat().st_size > 0, "The dependency license inventory is empty")
         require_named(root, "release-checklist.md", "the release checklist")
         audio = require_named(root, "single_a4.wav", "the installed synthetic smoke fixture")
+
+        if args.expect_asio:
+            require(os.name == "nt", "ASIO package validation is only applicable on Windows")
+            rtaudio_license = license_file.parent / "third-party" / "rtaudio" / "LICENSE.txt"
+            require(rtaudio_license.is_file(), "The RtAudio license is missing from the package")
+            require("RtAudio" in rtaudio_license.read_text(encoding="utf-8"),
+                    "The packaged RtAudio license does not identify RtAudio")
 
         if args.expect_msvc_runtime:
             require(os.name == "nt", "MSVC runtime validation is only applicable on Windows")

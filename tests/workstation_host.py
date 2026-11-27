@@ -16,7 +16,6 @@ import time
 import urllib.request
 import wave
 from urllib.parse import urlsplit
-import wave
 import xml.etree.ElementTree as ET
 
 
@@ -122,7 +121,8 @@ def exports(directory):
     assert (directory / "transcription.mid").read_bytes().startswith(b"MThd")
     assert len((directory / "transcription.txt").read_text(encoding="utf-8")) > 20
     score = json.loads((directory / "transcription.score.json").read_text(encoding="utf-8"))
-    assert score["schema_version"] == 1 and score["notes"], "Score JSON export lacks notes"
+    assert score["schema_version"] == 2 and score["notes"] and \
+        isinstance(score["corrections"], list), "Canonical score JSON export is invalid"
 
 
 def webview(executable, audio, directory, polyphonic=False):
@@ -386,7 +386,7 @@ def webview(executable, audio, directory, polyphonic=False):
             "document.getElementById('activity-panel').dataset.state === 'error'"))
         assert connection.evaluate(
             "!document.getElementById('transcribe-button').disabled"), "Actual decoder error left workstation locked"
-        print("Actual WebView2/C++ journey: setup, engine, edits/undo, export, v4 save/reopen, annotations/settings, explicit audio copy, missing-audio relocation, corruption rejection, cancellation and decoder errors passed")
+        print("Actual WebView2/C++ journey: setup, engine, edits/undo, export, v6 save/reopen, annotations/settings, explicit audio copy, missing-audio relocation, corruption rejection, cancellation and decoder errors passed")
     except Exception:
         if connection:
             print("Actual-host failure state:", connection.evaluate("""({

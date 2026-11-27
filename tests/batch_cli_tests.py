@@ -149,10 +149,12 @@ def main():
             explicit_xml, explicit_tab, explicit_midi, explicit_json, explicit_score,
             explicit_events, explicit_project,
         )), "Explicit relative output paths were not resolved from the manifest directory")
+        canonical_score = json.loads(explicit_score.read_text(encoding="utf-8"))
         require(explicit_midi.read_bytes().startswith(b"MThd")
                 and json.loads(explicit_json.read_text(encoding="utf-8"))["notes"]
-                and json.loads(explicit_score.read_text(encoding="utf-8"))["schema_version"] == 1,
-                "Manifest MIDI, JSON or legacy score-project export is invalid")
+                and canonical_score["schema_version"] == 2
+                and isinstance(canonical_score["corrections"], list),
+                "Manifest MIDI, JSON or canonical score-project export is invalid")
         default_xml = output_dir / "000002_音频, take.musicxml"
         default_events = output_dir / "000002_音频, take.events.json"
         require(default_xml.is_file() and default_events.is_file(),

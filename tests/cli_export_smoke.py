@@ -320,7 +320,8 @@ def main():
         require(exported.tag == "score-partwise", "MusicXML root is not score-partwise")
         result_json = json.loads(notes_json.read_text(encoding="utf-8"))
         canonical_project = json.loads(score_project.read_text(encoding="utf-8"))
-        require(canonical_project["schema_version"] == 1,
+        require(canonical_project["schema_version"] == 2
+                and isinstance(canonical_project["corrections"], list),
                 "Score project schema version is missing or unsupported")
         require(canonical_project["notes"] and canonical_project["source_events"],
                 "Score project is missing canonical notes or source-event provenance")

@@ -296,8 +296,10 @@ evaluation scripts and baseline gates remain authoritative for quality.
 
 ### Measured validation
 
-The final implementation was built on Windows with LLVM-MinGW Clang 23.1.1,
-Python 3.12.10 and, for optional model tests, ONNX Runtime 1.20.1 CPU.
+This earlier engine validation was performed on Windows with LLVM-MinGW Clang
+23.1.1, Python 3.12.10 and, for optional model tests, ONNX Runtime 1.20.1 CPU.
+See the [local reliability matrix](reliability.md#executed-local-release-readiness-matrix)
+for later release validation.
 
 | Configuration/check | Executed result |
 |---|---|

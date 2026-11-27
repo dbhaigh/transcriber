@@ -2,6 +2,8 @@ cmake_minimum_required(VERSION 3.20)
 project(transcriber VERSION 0.1.10 LANGUAGES CXX)
 
 option(TRANSCRIBE_ENABLE_ASIO "Build real-time capture using RtAudio's ASIO backend" OFF)
+set(TRANSCRIBE_RTAUDIO_LICENSE_FILE "" CACHE FILEPATH
+    "Path to the RtAudio license for ASIO-enabled packages")
 option(TRANSCRIBE_ENABLE_ONNX "Build ONNX Runtime model inference support" OFF)
 option(TRANSCRIBE_ONNX_ENABLE_CUDA "Enable ONNX Runtime CUDA execution provider selection" OFF)
 option(TRANSCRIBE_ONNX_ENABLE_DIRECTML "Enable ONNX Runtime DirectML execution provider selection" OFF)
@@ -785,8 +787,26 @@ install(FILES
     docs/engines.md
     docs/neural-strategy.md
     DESTINATION share/doc/transcriber)
+install(DIRECTORY docs/ DESTINATION share/doc/transcriber/docs
+    FILES_MATCHING PATTERN "*.md")
 install(DIRECTORY samples/ DESTINATION share/transcriber/samples
     FILES_MATCHING PATTERN "*.wav" PATTERN "*.expected.txt" PATTERN "README.md")
+if(TRANSCRIBE_ENABLE_ASIO)
+    if(TRANSCRIBE_RTAUDIO_LICENSE_FILE)
+        if(NOT EXISTS "${TRANSCRIBE_RTAUDIO_LICENSE_FILE}" OR
+           IS_DIRECTORY "${TRANSCRIBE_RTAUDIO_LICENSE_FILE}")
+            message(FATAL_ERROR
+                "TRANSCRIBE_RTAUDIO_LICENSE_FILE must name an existing file.")
+        endif()
+        install(FILES "${TRANSCRIBE_RTAUDIO_LICENSE_FILE}"
+            DESTINATION share/doc/transcriber/third-party/rtaudio
+            RENAME LICENSE.txt)
+    else()
+        message(WARNING
+            "The RtAudio license was not supplied. Set "
+            "TRANSCRIBE_RTAUDIO_LICENSE_FILE before redistributing an ASIO-enabled build.")
+    endif()
+endif()
 if(WIN32)
     if(TRANSCRIBE_ENABLE_WEBVIEW2)
         install(TARGETS transcriber-gui RUNTIME DESTINATION bin)

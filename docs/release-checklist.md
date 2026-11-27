@@ -20,10 +20,10 @@ acceptance. A CI-generated `pending` report is not a release sign-off.
 - The default C++20 build is dependency-light and reads WAV audio. FFmpeg,
   ONNX Runtime, Windows ASIO capture, Media Foundation video, WebView2, and
   Verovio are optional.
-- CPack produces ZIP/TGZ archives, not a managed installer. Uninstall means
-  closing the application and removing its extracted directory. Updating is a
-  manual replacement; back up project files first. The application does not
-  register an updater or uninstaller.
+- Release packaging explicitly selects CPack ZIP/TGZ archives, not a managed
+  installer. Uninstall means closing the application and removing its extracted
+  directory. Updating is a manual replacement; back up project files first. The
+  application does not register an updater or uninstaller.
 - CI is configured to extract artifacts outside the build tree, check required
   payload files, and run `--help` plus WAV transcription/export. The default
   Linux archive is configured to run in a network-disabled Ubuntu runtime
@@ -67,8 +67,9 @@ acceptance. A CI-generated `pending` report is not a release sign-off.
   artifact. In particular, inspect ONNX Runtime notices, WebView2 notices,
   Verovio LGPL materials, MSVC redistributable terms, and the exact FFmpeg
   build/license configuration.
-- [ ] Verify that model weights, evaluation audio, credentials, and local
-  project files are absent from release archives.
+- [ ] Verify that only intended, properly licensed model weights are included
+  (the CPU ONNX package includes the pinned Basic Pitch model). Exclude
+  evaluation audio, credentials, and local project files from release archives.
 
 ### Build, tests, and package qualification
 
@@ -170,8 +171,9 @@ Sanitizers: cmake --preset linux-sanitizer
 For direct CPack archive verification, run
 `python tests/package_smoke.py <archive> --isolated-runtime`; add
 `--expect-ffmpeg`, `--expect-model`, `--expect-webview2`, or
-`--expect-verovio` only for matching builds. FFmpeg's system runtime is still
-an external prerequisite even when the FFmpeg package smoke passes.
+`--expect-verovio` only for matching builds, and `--expect-msvc-runtime` for an
+MSVC package. FFmpeg's system runtime is still an external prerequisite even
+when the FFmpeg package smoke passes.
 
 ### Local WebView2 and Verovio build
 
