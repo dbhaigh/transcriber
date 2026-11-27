@@ -13,6 +13,7 @@ import tempfile
 import zipfile
 from contextlib import contextmanager
 from pathlib import Path, PurePosixPath
+from urllib.parse import unquote
 
 
 def require(condition, message):
@@ -86,6 +87,20 @@ def require_named(root, name, description=None):
     return matches[0]
 
 
+def local_links(document):
+    text = re.sub(r"```.*?```", "", document.read_text(encoding="utf-8"), flags=re.S)
+    for link in re.findall(r"(?<!!)\[[^\]]+\]\(([^)]+)\)", text):
+        link = link.strip()
+        if not link:
+            continue
+        link = link.split()[0].strip("<>")
+        if not link or link.startswith(("#", "http:", "https:", "mailto:", "data:")):
+            continue
+        target = unquote(link.split("#", 1)[0])
+        if target:
+            yield target
+
+
 def run(command, cwd, environment, timeout=90):
     completed = subprocess.run(
         [str(part) for part in command],
@@ -128,12 +143,19 @@ def main():
                 "Packaged project license is not MIT")
         readme = license_file.parent / "README.md"
         require(readme.is_file(), "The packaged README is missing beside the project license")
-        guide_links = set(re.findall(
-            r"\]\((docs/[^)#]+)(?:#[^)]*)?\)", readme.read_text(encoding="utf-8")))
-        require(guide_links, "The packaged README contains no documentation links")
-        for guide in guide_links:
-            require((readme.parent / PurePosixPath(guide)).is_file(),
-                    f"Packaged README documentation link is missing: {guide}")
+        readme_links = set(local_links(readme))
+        require(readme_links, "The packaged README contains no local links")
+        for target in readme_links:
+            require((readme.parent / PurePosixPath(target)).is_file(),
+                    f"Packaged README link is missing: {target}")
+        for directory in ("docs", "python", "samples"):
+            guide_directory = readme.parent / directory
+            require(guide_directory.is_dir(), f"Packaged guide directory is missing: {directory}")
+            for guide in guide_directory.rglob("*.md"):
+                for target in local_links(guide):
+                    if target.lower().endswith(".md"):
+                        require((guide.parent / PurePosixPath(target)).is_file(),
+                                f"Packaged guide link is missing: {guide.name}: {target}")
         docs = require_named(root, "dependency-licenses.md", "the dependency license inventory")
         require(docs.stat().st_size > 0, "The dependency license inventory is empty")
         require_named(root, "release-checklist.md", "the release checklist")

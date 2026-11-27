@@ -597,10 +597,11 @@ errors; separate Linux jobs are configured for
 AddressSanitizer/UndefinedBehaviorSanitizer tests and `clang-tidy`. The workflow
 configures CPack ZIP/TGZ creation, extracted-package CLI/help/WAV-export
 checks, and feature-specific payload/notices audits. Archives include the
-README-linked guides under `share/doc/transcriber/docs`. MSVC package rules
-stage detected runtime DLLs. Linux CPU ONNX package rules stage its runtime library
-and notices; Windows CPU packages stage `onnxruntime.dll` when it is present
-in the supplied runtime distribution. WebView2 package checks cover its
+README-linked guides under `share/doc/transcriber`; links from those guides to
+source files and evaluation reports require a repository checkout. MSVC package
+rules stage detected runtime DLLs. Linux CPU ONNX package rules stage its
+runtime library and notices; Windows CPU packages stage `onnxruntime.dll` when
+it is present in the supplied runtime distribution. WebView2 package checks cover its
 loader, bootstrapper, local assets, and notices. The default Linux archive is
 configured to run in a network-disabled Ubuntu runtime container without the
 build toolchain.

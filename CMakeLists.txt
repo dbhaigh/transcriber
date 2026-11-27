@@ -789,6 +789,16 @@ install(FILES
     DESTINATION share/doc/transcriber)
 install(DIRECTORY docs/ DESTINATION share/doc/transcriber/docs
     FILES_MATCHING PATTERN "*.md")
+install(FILES python/README.md DESTINATION share/doc/transcriber/python)
+install(FILES
+    python/models/README.md
+    python/models/LICENSE-basic-pitch.txt
+    python/models/basic_pitch.provenance.json
+    DESTINATION share/doc/transcriber/python/models)
+install(DIRECTORY python/evaluation/
+    DESTINATION share/doc/transcriber/python/evaluation
+    FILES_MATCHING PATTERN "*.md")
+install(FILES samples/README.md DESTINATION share/doc/transcriber/samples)
 install(DIRECTORY samples/ DESTINATION share/transcriber/samples
     FILES_MATCHING PATTERN "*.wav" PATTERN "*.expected.txt" PATTERN "README.md")
 if(TRANSCRIBE_ENABLE_ASIO)

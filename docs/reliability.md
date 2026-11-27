@@ -173,7 +173,8 @@ was available for UI tests.
 | Dependency-light Release | Full CTest: **331 passed, 3 skipped / 334 registered**. |
 | ONNX CPU + ASIO + video + WebView2 + Verovio Release | Full CTest: **345 passed, 2 skipped / 347 registered**. |
 | Windows camera and encoder smoke | Both detected cameras delivered frames sequentially; a synthetic MP4 encoder/decode round trip passed. |
-| Actual WebView2 host | Editing, schema-6 project save/reopen, JSON export, polyphonic transcription, and synthetic video-calibration workflows passed. |
+| Actual WebView2 host from extracted ZIP | Editing, schema-6 project save/reopen, JSON export, polyphonic transcription, and synthetic video-calibration workflows passed. |
+| Default and full Windows ZIPs | Extracted package/CLI smoke passed; the full archive includes the ONNX model/runtime, WebView2/Verovio assets, MSVC runtime, and RtAudio license. |
 
 Both suites skipped symbolic-link creation because the Windows account lacked
 the required privilege, and skipped the optional real-audio fixture. The
