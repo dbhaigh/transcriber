@@ -289,12 +289,12 @@ peak remains near the 120-second value. This verifies bounded **working audio**
 on a practical multi-hour input, not constant-sized accumulated notes or the
 performance of two hours of dense guitar: only 5% of this fixture is sounding.
 
-Machine-readable and companion readable reports are generated locally at:
+Machine-readable and companion readable reports are generated locally as:
 
-* [short/long JSON](../build-onnx-asio-mingw/evaluation/long-pipeline/short-long.json)
-  and [Markdown](../build-onnx-asio-mingw/evaluation/long-pipeline/short-long.md);
-* [two-hour JSON](../build-onnx-asio-mingw/evaluation/long-pipeline/two-hour.json)
-  and [Markdown](../build-onnx-asio-mingw/evaluation/long-pipeline/two-hour.md).
+* `build-onnx-asio-mingw/evaluation/long-pipeline/short-long.json`
+  and `short-long.md`;
+* `build-onnx-asio-mingw/evaluation/long-pipeline/two-hour.json`
+  and `two-hour.md`.
 
 These build-directory artifacts are intentionally untracked; the commands above
 recreate them. The two reports identify the same final runner binary and check

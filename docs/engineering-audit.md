@@ -429,7 +429,7 @@ The following text sources were read, including both Windows front ends:
 | Engine and decoders | [transcriber.cpp](../src/transcriber.cpp), [audio_file.cpp](../src/audio_file.cpp), [ffmpeg_audio.cpp](../src/ffmpeg_audio.cpp) |
 | Capture/concurrency | [asio_capture.cpp](../src/asio_capture.cpp), [audio_ring_buffer.cpp](../src/audio_ring_buffer.cpp), realtime implementation in [transcriber.cpp](../src/transcriber.cpp) |
 | CLI and exporters | [main.cpp](../src/main.cpp), [musicxml.cpp](../src/musicxml.cpp), [guitar_tab.cpp](../src/guitar_tab.cpp) |
-| Windows GUIs | [gui.cpp](../src/gui.cpp), [gui_webview.cpp](../src/gui_webview.cpp), [gui_transcription.hpp](../src/gui_transcription.hpp), [gui_transcription.cpp](../src/gui_transcription.cpp) |
+| Windows GUIs | [historical gui.cpp](https://github.com/dbhaigh/transcriber/blob/0561397b3705aeb8763726ea4b73fd83b4012aac/src/gui.cpp), [gui_webview.cpp](../src/gui_webview.cpp), [gui_transcription.hpp](../src/gui_transcription.hpp), [gui_transcription.cpp](../src/gui_transcription.cpp) |
 | Web UI | [index.html](../ui/index.html), [styles.css](../ui/styles.css), [app.js](../ui/app.js), [editor.js](../ui/editor.js) |
 | Tests and fixtures | [Catch2 tests](../tests/transcribe_tests.cpp), [CLI export smoke](../tests/cli_export_smoke.py), [UI smoke](../tests/ui_smoke.py), [real-audio smoke](../tests/real_audio_smoke.py), [sample generator](../samples/generate_samples.py), [sample provenance](../samples/README.md), both expected-pitch fixture files |
 | Evaluation/provenance | [project README](../README.md), [Python README](../python/README.md), [evaluator](../python/evaluate_guitarset.py), [model README](../python/models/README.md), [model license](../python/models/LICENSE-basic-pitch.txt), structured summaries and per-recording count aggregation from [stored GuitarSet results](../python/evaluation/guitarset-v1.1.0-results.json) |
@@ -943,7 +943,7 @@ tests, and a separate real-world holdout before making quality claims.
 ### F16 - Saved unavailable model settings can disable usable GUI workflows
 
 - **Severity / impact:** Medium; confirmed conditional capability bug.
-- **Source / evidence:** [native preferences/validation](../src/gui.cpp#L231)
+- **Source / evidence:** [historical native preferences/validation](https://github.com/dbhaigh/transcriber/blob/0561397b3705aeb8763726ea4b73fd83b4012aac/src/gui.cpp#L231)
   restores a model path, disables its controls without ONNX, then rejects
   the nonempty path. [WebView preferences](../ui/app.js#L68) similarly
   restore disabled model/polyphony values, which
@@ -1016,7 +1016,7 @@ tests, and a separate real-world holdout before making quality claims.
 ### F20 - Native polyphonic checkbox can silently run monophonic analysis
 
 - **Severity / impact:** Medium; confirmed native/WebView validation drift.
-- **Source / evidence:** [native checkbox submission](../src/gui.cpp#L371)
+- **Source / evidence:** [historical native checkbox submission](https://github.com/dbhaigh/transcriber/blob/0561397b3705aeb8763726ea4b73fd83b4012aac/src/gui.cpp#L371)
   permits checked "Polyphonic ONNX" without a model in an ONNX build.
   [run_transcription](../src/gui_transcription.cpp#L99) selects built-in
   analysis without propagating `AnalysisOptions.polyphonic`. WebView

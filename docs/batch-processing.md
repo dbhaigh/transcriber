@@ -78,8 +78,8 @@ quarters and zero-based source sample frames; records source and instrument
 metadata; and gives every note sounding/written MIDI pitch, measured onset and
 offset, score timing, voice, frame positions, confidence semantics and event
 provenance. A heuristic score is not described as a calibrated probability.
-The separate `--project <path>` writes the native project schema v2 and
-references the original audio; audio is not embedded.
+The separate `--project <path>` writes the current native project schema
+(version 6) and references the original audio; audio is not embedded.
 
 Legacy JSON output and `--score-project` remain available with their existing
 contracts.

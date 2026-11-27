@@ -15,10 +15,11 @@ acceptance. A CI-generated `pending` report is not a release sign-off.
 
 ## Current repository facts
 
-- Project version is 0.1.8; the CLI release banner is generated from the CMake
+- Project version is 0.1.10; the CLI release banner is generated from the CMake
   project version.
 - The default C++20 build is dependency-light and reads WAV audio. FFmpeg,
-  ONNX Runtime, Windows ASIO capture, WebView2, and Verovio are optional.
+  ONNX Runtime, Windows ASIO capture, Media Foundation video, WebView2, and
+  Verovio are optional.
 - CPack produces ZIP/TGZ archives, not a managed installer. Uninstall means
   closing the application and removing its extracted directory. Updating is a
   manual replacement; back up project files first. The application does not
