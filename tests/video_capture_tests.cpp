@@ -8,6 +8,7 @@
 #include <cstdlib>
 #include <mutex>
 #include <stdexcept>
+#include <string>
 #include <string_view>
 #include <thread>
 #include <utility>
@@ -253,12 +254,19 @@ TEST_CASE("Media Foundation camera smoke test is opt-in and skippable",
              << format.frames_per_second << " fps " << format.subtype);
         std::atomic<std::uint64_t> frames{};
         std::atomic<bool> valid_frames{true};
+        std::string capture_events;
         source->start([&frames, &valid_frames](auto frame) {
             if (!frame.handle || frame.handle->format.width == 0 ||
                 frame.handle->format.height == 0 || frame.handle->bytes.empty()) {
                 valid_frames.store(false, std::memory_order_relaxed);
             }
             frames.fetch_add(1, std::memory_order_relaxed);
+        }, [&capture_events](const auto& event) {
+            if (event.kind == transcribe::video::VideoCaptureEventKind::DeviceLost ||
+                event.kind == transcribe::video::VideoCaptureEventKind::CaptureError) {
+                if (!capture_events.empty()) capture_events += "; ";
+                capture_events += event.message;
+            }
         });
         const auto deadline = std::chrono::steady_clock::now() +
             std::chrono::seconds(5);
@@ -267,9 +275,12 @@ TEST_CASE("Media Foundation camera smoke test is opt-in and skippable",
             std::this_thread::sleep_for(std::chrono::milliseconds(20));
         }
         source->stop();
+        const auto callback_error = source->last_callback_error();
+        INFO("Capture events: " << capture_events);
+        INFO("Capture callback error: " << callback_error);
         CHECK(frames.load(std::memory_order_relaxed) > 0);
         CHECK(valid_frames.load(std::memory_order_relaxed));
-        CHECK(source->last_callback_error().empty());
+        CHECK(callback_error.empty());
     }
 }
 #endif

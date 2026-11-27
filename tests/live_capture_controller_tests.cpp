@@ -160,7 +160,8 @@ void configure_video_capture(ControllerFixture& fixture,
                              const std::filesystem::path& output_path,
                              video::FakeVideoScenario scenario = {},
                              bool require_video = false,
-                             std::chrono::milliseconds flush_delay = 0ms) {
+                             std::chrono::milliseconds flush_delay = 0ms,
+                             std::chrono::microseconds wake_delay_per_block = 0us) {
     fixture.request.capture_seconds = 0.4;
     fixture.request.video_capture = LiveVideoCaptureRequest{
         .require_video = require_video,
@@ -173,7 +174,7 @@ void configure_video_capture(ControllerFixture& fixture,
     fixture.callbacks.create_video_encoder = [flush_delay] {
         return std::make_unique<ControllerMockEncoder>(flush_delay);
     };
-    fixture.callbacks.capture = [](
+    fixture.callbacks.capture = [wake_delay_per_block](
         double, transcribe::live::LiveTranscriptionSession& session,
         std::stop_token, const std::function<void(double)>&,
         const AsioCaptureOptions& options, const std::function<void()>& update) {
@@ -183,9 +184,17 @@ void configure_video_capture(ControllerFixture& fixture,
         const auto audio_origin = std::chrono::steady_clock::now();
         std::uint64_t first = 0;
         for (; first < 3200; first += samples.size()) {
+            std::this_thread::sleep_for(
+                wake_delay_per_block *
+                static_cast<std::int64_t>(first / samples.size()));
+            // The synthetic audio clock advances by frames, not scheduler wake-up time.
+            const auto nominal_time = audio_origin +
+                std::chrono::duration_cast<std::chrono::steady_clock::duration>(
+                    std::chrono::duration<double>(
+                        static_cast<double>(first) / 8000.0));
             const auto captured = std::chrono::duration_cast<
                 transcribe::live::Nanoseconds>(
-                    std::chrono::steady_clock::now().time_since_epoch());
+                    nominal_time.time_since_epoch());
             const auto pushed = session.push({
                 session.options().format, first, samples, captured, false});
             if (pushed != transcribe::live::PushStatus::Accepted) {
@@ -327,7 +336,7 @@ TEST_CASE("live controller coordinates synchronized video segments without chang
     scenario.disconnect_before_frames = {7};
     scenario.supported_formats = {{16, 16, 50.0, "RGB32"}};
     configure_video_capture(with_video, directory.path / "take.mp4",
-                            scenario, true);
+                            scenario, true, 0ms, 500us);
     auto video_outcome = with_video.run();
 
     REQUIRE(video_outcome.video_recording);
@@ -337,13 +346,16 @@ TEST_CASE("live controller coordinates synchronized video segments without chang
     INFO(with_video.bridge->video_health->mapping_provenance);
     INFO(with_video.bridge->video_health->status);
     INFO(with_video.bridge->video_health->synchronization_observations);
-    REQUIRE(std::any_of(
+    const auto synchronized_segment = std::find_if(
         video_outcome.video_recording->project_video->segments.begin(),
         video_outcome.video_recording->project_video->segments.end(),
         [](const auto& segment) {
             return segment.clock_mapping.provenance ==
                 media::ClockMappingProvenance::ArrivalTimeEstimate;
-        }));
+        });
+    REQUIRE(synchronized_segment !=
+            video_outcome.video_recording->project_video->segments.end());
+    REQUIRE(std::abs(synchronized_segment->clock_mapping.drift_ppm) < 10.0);
     ProjectDocument project;
     project.id = "synchronized-live-take";
     project.score = video_outcome.result.score;

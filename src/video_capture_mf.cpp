@@ -393,7 +393,8 @@ protected:
                 flush_condition_.wait(lock, [this] { return flush_complete_; });
             } else {
                 report_callback_error(
-                    "Could not flush pending camera samples while stopping.");
+                    "Could not flush pending camera samples while stopping (HRESULT " +
+                    std::to_string(static_cast<unsigned long>(flush_status)) + ").");
             }
         }
         capture_started_ = false;
@@ -464,9 +465,12 @@ private:
         if (!active_.load(std::memory_order_acquire)) return;
         if (FAILED(status) || (flags & MF_SOURCE_READERF_ERROR) != 0) {
             active_.store(false, std::memory_order_release);
+            const auto message = FAILED(status)
+                ? "Media Foundation reported camera loss (HRESULT " +
+                      std::to_string(static_cast<unsigned long>(status)) + ")."
+                : "Media Foundation reported camera loss (source reader error flag).";
             publish_event({VideoCaptureEventKind::DeviceLost, epoch_,
-                           frame_index_, negotiated_format(),
-                           "Media Foundation reported camera loss.", device_id_});
+                           frame_index_, negotiated_format(), message, device_id_});
             epoch_ = ++epoch_counter_;
             frame_index_ = 0;
             publish_event({VideoCaptureEventKind::CaptureError, epoch_, 0,
