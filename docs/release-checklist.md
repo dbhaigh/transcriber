@@ -38,6 +38,9 @@ acceptance. A CI-generated `pending` report is not a release sign-off.
   present in the supplied runtime distribution. GPU provider dependencies are not
   bundled or hardware-tested. FFmpeg shared libraries are not bundled; an
   FFmpeg package needs a compatible runtime installation on its target system.
+- For an ASIO-enabled package, set `TRANSCRIBE_RTAUDIO_LICENSE_FILE` to the
+  matching RtAudio license. The separate ASIO SDK redistribution terms still
+  require review.
 - CI does not build ASIO because its SDK and hardware/runtime requirements are
   not supplied on hosted runners. A successful default build is not an ASIO
   qualification.
@@ -170,10 +173,10 @@ Sanitizers: cmake --preset linux-sanitizer
 
 For direct CPack archive verification, run
 `python tests/package_smoke.py <archive> --isolated-runtime`; add
-`--expect-ffmpeg`, `--expect-model`, `--expect-webview2`, or
-`--expect-verovio` only for matching builds, and `--expect-msvc-runtime` for an
-MSVC package. FFmpeg's system runtime is still an external prerequisite even
-when the FFmpeg package smoke passes.
+`--expect-ffmpeg`, `--expect-model`, `--expect-webview2`, `--expect-verovio`,
+or `--expect-asio` only for matching builds, and `--expect-msvc-runtime` for
+an MSVC package. FFmpeg's system runtime is still an external prerequisite
+even when the FFmpeg package smoke passes.
 
 ### Local WebView2 and Verovio build
 

@@ -596,8 +596,9 @@ Windows WebView2/Verovio builds. Production targets use compiler warnings as
 errors; separate Linux jobs are configured for
 AddressSanitizer/UndefinedBehaviorSanitizer tests and `clang-tidy`. The workflow
 configures CPack ZIP/TGZ creation, extracted-package CLI/help/WAV-export
-checks, and feature-specific payload/notices audits. MSVC package rules stage
-detected runtime DLLs. Linux CPU ONNX package rules stage its runtime library
+checks, and feature-specific payload/notices audits. Archives include the
+README-linked guides under `share/doc/transcriber/docs`. MSVC package rules
+stage detected runtime DLLs. Linux CPU ONNX package rules stage its runtime library
 and notices; Windows CPU packages stage `onnxruntime.dll` when it is present
 in the supplied runtime distribution. WebView2 package checks cover its
 loader, bootstrapper, local assets, and notices. The default Linux archive is
@@ -620,8 +621,12 @@ developer-supplied RtAudio/ASIO dependencies and are not exercised on hosted
 CI. See [the dependency inventory](docs/dependency-licenses.md) and
 [release checklist](docs/release-checklist.md) before redistribution. The
 repository is licensed under the MIT License; see [LICENSE](LICENSE). Optional
-dependencies retain their own licenses and notices.
+dependencies retain their own licenses and notices. Set
+`TRANSCRIBE_RTAUDIO_LICENSE_FILE` to the matching RtAudio license when packaging
+an ASIO-enabled build; review ASIO SDK redistribution terms separately.
 
-Do not commit model weights, unlicensed recordings, or generated build output.
-Model contributors should document provenance, license, sample rate, labels,
-and evaluation data alongside exported ONNX files.
+Do not commit unlicensed recordings or generated build output. Do not add model
+weights without reviewing their provenance and redistribution rights; the
+pinned Basic Pitch model is an intentional, documented exception. Model
+contributors should document provenance, license, sample rate, labels, and
+evaluation data alongside exported ONNX files.

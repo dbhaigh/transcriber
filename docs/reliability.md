@@ -30,8 +30,9 @@ cpack --config build-release\CPackConfig.cmake -G ZIP -B build-release\packages
 python tests\package_smoke.py build-release\packages\transcriber-0.1.10-win64.zip --isolated-runtime
 ```
 
-`--expect-model`, `--expect-webview2`, `--expect-verovio`, `--expect-ffmpeg`
-and `--expect-msvc-runtime` apply only to matching package configurations.
+`--expect-model`, `--expect-webview2`, `--expect-verovio`, `--expect-ffmpeg`,
+`--expect-asio` and `--expect-msvc-runtime` apply only to matching package
+configurations.
 Package tests extract and execute the CLI and validate installed assets; they
 do not launch the native GUI or establish audio-device compatibility.
 
@@ -159,11 +160,37 @@ qualification when not explicitly recorded in the measured matrix.
 
 ## Executed local release-readiness matrix
 
+### Transcriber 0.1.10 on Windows/MSVC
+
+On 2026-11-26, the merged release was built locally with Visual Studio 2022
+Build Tools 17.14, MSVC 14.44 and warnings as errors. The full-feature build
+enabled ONNX Runtime 1.20.1 CPU, RtAudio 6.0.1/ASIO, Media Foundation video,
+WebView2, and Verovio 6.3.0; FFmpeg and GPU providers were disabled. Node.js
+was available for UI tests.
+
+| Configuration/check | Executed outcome |
+|---|---|
+| Dependency-light Release | Full CTest: **331 passed, 3 skipped / 334 registered**. |
+| ONNX CPU + ASIO + video + WebView2 + Verovio Release | Full CTest: **345 passed, 2 skipped / 347 registered**. |
+| Windows camera and encoder smoke | Both detected cameras delivered frames sequentially; a synthetic MP4 encoder/decode round trip passed. |
+| Actual WebView2 host | Editing, schema-6 project save/reopen, JSON export, polyphonic transcription, and synthetic video-calibration workflows passed. |
+
+Both suites skipped symbolic-link creation because the Windows account lacked
+the required privilege, and skipped the optional real-audio fixture. The
+dependency-light suite also skipped an ONNX-only case. Camera smoke verifies
+frame delivery, not simultaneous cameras, image quality, calibrated ASIO
+synchronization, or a long take. The WebView2 video-calibration test uses
+synthetic media. Physical ASIO, clean-machine installation, a compatible
+fingertip model, and the complete manual acceptance checklist remain
+unqualified.
+
+### Earlier LLVM-MinGW validation
+
 Environment: Windows, LLVM-MinGW Clang 23.1.1, C++20, Python 3.12.10,
 ONNX Runtime 1.20.1 CPU. Release production targets used
 `TRANSCRIBE_WARNINGS_AS_ERRORS=ON`. These are local results, not claims that the
-remote CI jobs ran. Existing uncommitted work from the preceding improvements
-was retained.
+remote CI jobs ran. This is a historical snapshot; statements about what was
+not run locally apply to that earlier pass, not to the MSVC checks above.
 
 | Configuration/check | Executed outcome |
 |---|---|
